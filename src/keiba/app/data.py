@@ -315,7 +315,7 @@ class Source:
             return
         try:
             from ..live import jra
-            from ..live.wallet import _read, _snapshots
+            from ..live.wallet import _read, _snapshots, pick_result
             snaps = _snapshots(root)
             # 収集は終わった開催を7日で予定表から外す。履歴と結果のために、原本の記録に残っているレースを拾う
             from datetime import date
@@ -360,8 +360,10 @@ class Source:
                 s = snaps[(snaps["race_key"] == rk) & (snaps["kind"] == "result")]
                 if not len(s):
                     continue
-                try:
-                    results[rk] = jra.parse_result(_read(root, s.iloc[-1]))
+                try:   # 仮想財布・月次と同じ選び方（そろった結果の後の途中の取り直しで、表示を後戻りさせない）
+                    results[rk] = pick_result(root, s, self.races[rk].get("field_size"))
+                    if results[rk].get("newer_incomplete"):
+                        self.notes.append(f"{rk}：{results[rk]['newer_incomplete']}"[:200])
                 except Exception as exc:   # このレースだけ結果待ちのまま
                     self.notes.append(f"{rk} の結果を読めない：{exc!r}"[:200])
             for rk, res in results.items():

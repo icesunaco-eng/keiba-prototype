@@ -277,7 +277,8 @@ def _packet_text(rk: str, tp: str, r: dict, dl: datetime, inp: dict) -> str:
     packet = {
         "schema": SCHEMA_IN, "race_key": rk, "time_point": tp,
         "deadline": dl.isoformat(timespec="minutes"),
-        "race": {k: r.get(k) for k in ("race_date", "venue", "race_number", "post_time", "surface", "distance_m", "field_size", "race_name")},
+        "race": {k: r.get(k) for k in ("race_date", "venue", "race_number", "post_time", "surface", "distance_m", "field_size", "race_name")}
+        | ({"field_size": inp["field_size"]} if inp.get("field_size") is not None else {}),   # 名簿を照らした頭数（締切までに見えた値）
         "scratched_known": inp["scratched"],
         "horses": [{k: c.get(k) for k in ("horse_number", "waku", "horse_name", "sex", "age", "weight_carried",
                                           "jockey_name", "trainer_name", "sire", "dam", "damsire", "past_runs")}

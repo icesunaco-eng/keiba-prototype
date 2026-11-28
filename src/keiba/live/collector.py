@@ -262,7 +262,7 @@ class Collector:
 
     # ---- 保存 ----
     def _save(self, race_key: str | None, kind: str, tp: str | None, path: str, cname: str, page: str,
-              incomplete: str | None = None) -> dict:
+              incomplete: str | None = None, extra: dict | None = None) -> dict:
         ts = self.now()
         sub = Path(*race_key.split("|")) if race_key else Path("_index")
         d = self.root / "snapshots" / sub
@@ -275,6 +275,7 @@ class Collector:
         rec = {"race_key": race_key, "kind": kind, "time_point": tp, "fetched_at": ts.isoformat(timespec="seconds"),
                "path": str((d / name).relative_to(self.root)), "sha256": hashlib.sha256(body).hexdigest(),
                "source": jra.BASE + path, "cname": cname}
+        rec.update(extra or {})
         if incomplete:
             rec["incomplete"] = incomplete   # 途中のページ：原本は残すが、正式の材料には数えない（official.capture_records）
         if rnd:
@@ -414,17 +415,24 @@ class Collector:
         if tp == "result":
             for path, cname in (r.get("result_links") or [])[:1]:
                 page = self.client.get(path, cname)
-                saved.append(self._save(rk, "result", tp, path, cname, page))
                 issue = result_issue(page, r.get("field_size"))
                 cancels = load_cancellations(self.root / CANCEL_FILE)
-                parsed = jra.parse_result(page)
+                try:
+                    parsed = jra.parse_result(page)
+                except Exception:   # 読めないページ：今までどおり原本は保存してから止める（途中の印つき）
+                    self._save(rk, "result", tp, path, cname, page, issue or "結果のページを読めない",
+                               {"field_size": r.get("field_size")})
+                    raise
                 if issue and cancel_notice(rk, cancels) and empty_page_of(rk, parsed):
                     r["cancel_empty_page"] = True   # 取りやめのお知らせがあり、このレースの空の結果が出ている（「取れなかった」にしない）
                 if issue and cancelled_result(rk, cancels, parsed, r, self.now()):
                     issue = None   # JRAが取りやめを発表し、結果の行も無い：取り直しをやめる（返還は精算の側で行う）
+                # 途中までの結果（着順の空欄・払戻の欠けなど）は、目録にもその印を残す（そろった結果と途中の結果を記録で分ける。
+                # 使う結果は wallet.pick_result が原本から選ぶので、印の無い前の版の記録も同じに扱える）
+                saved.append(self._save(rk, "result", tp, path, cname, page, issue,
+                                        {"field_size": r.get("field_size")}))
                 if issue:
-                    # 途中までの結果（着順の空欄・払戻の欠けなど）：保存はするが「取得済み」にせず、窓の間は次の回に取り直す
-                    saved[-1]["incomplete"] = issue
+                    # 保存はするが「取得済み」にせず、窓の間は次の回に取り直す
                     return saved
         else:
             active = None   # この回の出馬表で取消でない馬番（三連複のページに全組が載っているかを見る）
@@ -433,7 +441,9 @@ class Collector:
             if r.get("card_cname"):  # 出馬表は毎時点取る（取消を、その時点の締切までの情報で反映するため）
                 from .wallet import card_state
                 card_page = self.client.get("/JRADB/accessD.html", r["card_cname"])
-                saved.append(self._save(rk, "card", tp, "/JRADB/accessD.html", r["card_cname"], card_page))
+                # 取ったときの一覧の頭数も残す（名簿の検査は、締切までに見えた頭数で行う。wallet.live_tables）
+                saved.append(self._save(rk, "card", tp, "/JRADB/accessD.html", r["card_cname"], card_page,
+                                        extra={"field_size": r.get("field_size")}))
                 try:
                     card_all = jra.parse_card(card_page)
                     # 一覧の頭数と合わない・馬番の欠け・重複・読めない行・表の数や入れ子の問題（取消込みの全行で見る）

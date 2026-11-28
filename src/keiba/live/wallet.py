@@ -89,8 +89,42 @@ def _snapshots(root: Path) -> pd.DataFrame:
     return df
 
 
+class SnapshotDamaged(OSError):
+    """原本のバイト列が、保存したときの SHA-256（目録の sha256）と違う（空になった・途中で切れた・置き換わった）。
+    読めない原本と同じ扱い（そのレースを保留にし、月次はその月を書かない）。"""
+
+
 def _read(root: Path, rec) -> str:
-    return (root / rec["path"]).read_text(encoding="utf-8")
+    """目録の1行の原本を読む。目録に保存したときの SHA-256 があれば、解析の前にバイト列と照らし、違えば SnapshotDamaged。
+    （ファイルが無いのと同じく、空・途中切れの原本を「結果がまだ」「出馬表が途中」と取り違えない）"""
+    import hashlib
+    body = (root / rec["path"]).read_bytes()
+    want = rec.get("sha256") if hasattr(rec, "get") else None
+    if isinstance(want, str) and len(want) == 64 and hashlib.sha256(body).hexdigest() != want.lower():
+        raise SnapshotDamaged(f"原本が保存したときと違う（{rec['path']}・今 {len(body)}バイト）")
+    # 今までの read_text と同じ読み方（改行は \n にそろえる）
+    return body.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _known(x) -> bool:
+    """目録の列の値が入っているか（列の無い行は None か NaN になる）。"""
+    return x is not None and not (isinstance(x, float) and x != x)
+
+
+def pick_result(root: Path, res: pd.DataFrame, field_size) -> dict:
+    """そのレースの結果の原本（目録の結果の行、古い順）から、使う結果を選ぶ（仮想財布・月次・画面が同じ選び方）。
+    いちばん新しい取得がそろった結果ならそれ（訂正もこれで入る）。途中なら、それより前にそろった結果があればそれを使い、
+    newer_incomplete に理由を入れる（精算はしない。完全な結果を確かめた後に途中の結果を取り直しても、画面・月次を
+    後戻りさせない）。そろった結果が1つも無ければ、いちばん新しい取得（今までどおり結果待ち）。"""
+    latest = jra.parse_result(_read(root, res.iloc[-1]))
+    if result_ready(latest, field_size):
+        return latest
+    for i in range(len(res) - 2, -1, -1):
+        older = jra.parse_result(_read(root, res.iloc[i]))   # 前の原本が壊れていれば例外（そのレースを保留）
+        if result_ready(older, field_size):
+            return dict(older, newer_incomplete=f"{res.iloc[-1]['fetched_at']} の取り直しが途中（"
+                                                  f"{res.iloc[i]['fetched_at']} にそろった結果を使う。精算は保留）")
+    return latest
 
 
 def card_problem(nums: list[int], field_size) -> str | None:
@@ -282,7 +316,11 @@ def live_tables(root: Path, state: dict, snaps: pd.DataFrame, held: dict | None 
                 if tp == "15m" and not (len(win) or len(trio)):
                     continue  # 15分前は配分の見直しだけ。新しいオッズが無ければ作らない
                 active = [int(c["horse_number"]) for c in card]  # 出走馬（取消を除く）。オッズの組はこれとぴったり照らす
-                card_issue = roster = roster_issue(card_all, r.get("field_size"))
+                # 名簿は、その出馬表を取ったときの一覧の頭数で照らす（取得の記録に残した値。締切の後に一覧だけ直っても、
+                # 締切までにそろわなかった名簿をそろったことにしない。値の無い前の版の記録は今の一覧の頭数）
+                seen_size = cards.iloc[-1].get("field_size") if "field_size" in cards.columns else None
+                seen_size = int(seen_size) if _known(seen_size) else r.get("field_size")
+                card_issue = roster = roster_issue(card_all, seen_size)
                 card_at = datetime.fromisoformat(cards.iloc[-1]["fetched_at"])
                 opens = dl - timedelta(minutes=CAPTURE_LEAD_MIN)
                 if not card_issue and card_at < opens:
@@ -314,11 +352,12 @@ def live_tables(root: Path, state: dict, snaps: pd.DataFrame, held: dict | None 
                                                              {"pass": False, "reasons": ["前日はオッズを使わない（未発売のことが多い）"]},
                                                              card_issue),
                                     "roster_issue": roster,   # 名簿そのものの問題（まむの入力はこれがあると出さない）
+                                    "field_size": seen_size,  # 名簿を照らした一覧の頭数（まむの入力にもこれを書く）
                                     "card_fetched_at": cards.iloc[-1]["fetched_at"],
                                     "snapshots": [cards.iloc[-1]["sha256"], *win["sha256"].tolist()[-1:], *trio["sha256"].tolist()[-1:]]}
             res = s[s["kind"] == "result"] if len(s) else s
             if len(res):  # 結果が出たレースは確定行（過去走として使う）。発走前の入力（判定・予想用）はそのまま残す
-                parsed = jra.parse_result(_read(root, res.iloc[-1]))
+                parsed = pick_result(root, res, r.get("field_size"))
                 inputs[(rk, "result")] = parsed
                 if parsed["rows"]:
                     cards = s[s["kind"] == "card"]
@@ -641,6 +680,8 @@ def _settle(led, inputs: dict, state: dict, root: Path, now: datetime | None = N
             finished = [(r["horse_number"], r["finish_position"]) for r in rows if r["status"] == "finished"]
             if not result_ready(res, (state["races"].get(rk) or {}).get("field_size")):
                 continue   # 結果を一部しか読めていない：不成立の返還などを書かず、次の回で完全な結果を待つ
+            if res.get("newer_incomplete"):
+                continue   # そろった結果の後の取り直しが途中：新しい精算はせず、次にそろった結果を取れた回に精算する
             for (m, ver) in sorted({(k[2], k[3]) for k in preds if k[0] == rk}):
                 try:
                     p = preds.get((rk, "15m", m, ver)) or preds.get((rk, "1h", m, ver))

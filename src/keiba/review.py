@@ -188,7 +188,13 @@ def build_review(paths, month: str | None, start: str | None = None, end: str | 
 
 # 月次の作り方の版。作り方を変えたら上げる（目印が変わるので、前の作り方で書いた月次は次の見回りで書き直す）
 # 2：オッズの判定に、予定表から外したレースも入れる（前の作り方は、外れたレースの判定を月次から落としていた）
-REVIEW_FORMAT = 2
+# 3：原本を保存したときの SHA-256 と照らす・そろった結果の後の途中の取り直しで結果を落とさない・目印にその月のレースの数（k）。
+#    前の作り方で、空・途中切れの原本や途中の取り直しのせいで結果の欠けた月次も、次の見回りで書き直す
+REVIEW_FORMAT = 3
+# 目印のうち、追記だけで減らないもの（台帳の精算・予想、収集の目録・発走時刻・取りやめ・予定表から外したレースの記録、
+# 予定表＋外したレースのレースの数）。前に書いた月次の目印より減っていたら、記録が一時的に見えない（置き換え中・
+# 消えた等）ので、その月は書かない（ReviewUnreadable）
+GROWING = "spchxak"
 MARKS_FILE = ".marks.json"   # data/review/ の中。月 → 月次を書いたときの、その月の月次が読むものの数（month_marks）
 
 
@@ -245,15 +251,43 @@ def month_marks(paths) -> dict[str, str]:
     except (OSError, ValueError):
         races = {}
     seen: dict[str, list] = {}
+    keys: dict[str, set] = {}   # 月 → 予定表＋予定表から外したレースの鍵（予定表から外すのは記録を書いてからなので減らない）
     for rk, r in sorted(races.items()):
         if isinstance(rk, str) and isinstance(r, dict):
             seen.setdefault(rk[:7], []).append((rk, r.get("post_time"), r.get("field_size")))
+            keys.setdefault(rk[:7], set()).add(rk)
+    try:
+        archived = read_jsonl(root / ARCHIVE_FILE)[0]
+    except OSError:   # 読めない回は数えない（前に書いたときより減るので、write_review がその月を書かない）
+        archived = []
+    for x in archived:
+        rk = x.get("race_key")
+        if isinstance(rk, str) and all(x.get(k) is not None for k in ("race_date", "venue", "race_number")):
+            keys.setdefault(rk[:7], set()).add(rk)   # 月次が読むのと同じ形の行だけ（review._results）
+    for m, ks in keys.items():
+        add(m, "k", len(ks))
     out = {}
     for m in sorted(set(parts) | set(seen)):
         d = parts.get(m, {})
         races_hash = hashlib.sha256(json.dumps(seen.get(m, []), default=str).encode()).hexdigest()[:12]
-        out[m] = f"v={REVIEW_FORMAT};" + ";".join(f"{k}={d.get(k, 0)}" for k in "spchxa") + f";r={races_hash}"
+        out[m] = f"v={REVIEW_FORMAT};" + ";".join(f"{k}={d.get(k, 0)}" for k in GROWING) + f";r={races_hash}"
     return out
+
+
+def shrunk(before, now) -> list[str]:
+    """前に書いた月次の目印（before）より、今の目印（now）で減った追記だけの数（GROWING）。どちらかが無ければ空。"""
+    if not isinstance(before, str) or not isinstance(now, str):
+        return []
+
+    def parse(s):
+        out = {}
+        for part in s.split(";"):
+            k, _, v = part.partition("=")
+            if k in GROWING and v.isdigit():
+                out[k] = int(v)
+        return out
+    a, b = parse(before), parse(now)
+    return [f"{k} {a[k]}→{b[k]}" for k in GROWING if k in a and k in b and b[k] < a[k]]
 
 
 def _marks(paths) -> dict:
@@ -299,6 +333,11 @@ def write_review(paths, month: str | None, start: str | None = None, end: str | 
         except BlockingIOError as exc:
             raise ReviewBusy(*exc.args) from exc
         count = month_marks(paths).get(month) if month else None   # 先に数える（作る途中に増えた分は、次の回に書き直す）
+        lost = shrunk(_marks(paths).get(month), count) if month else []
+        if lost:
+            # 収集の目録・予定表から外したレースの記録・台帳などが、前に書いたときより減っている（一時的に見えない）：
+            # 欠けた記録で月次を上書きしない。JSON・HTML・目印はそのままにして、見回りは次の回にもう一度書く
+            raise ReviewUnreadable(f"{month} の月次が読む記録が前に書いたときより減っている（{'、'.join(lost)}）")
         r = build_review(paths, month, start, end)
         path = _write_review_files(out, month or f"{start}_{end}", r)
         if month:
