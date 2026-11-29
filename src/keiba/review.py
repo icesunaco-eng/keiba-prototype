@@ -104,7 +104,10 @@ def comparison(preds: list, setts: list, results: dict) -> list:
     return out
 
 
-def build_review(paths, month: str | None, start: str | None = None, end: str | None = None) -> dict:
+def build_review(paths, month: str | None, start: str | None = None, end: str | None = None,
+                 seen: dict | None = None) -> dict:
+    """seen に辞書を渡すと、その期間の結果がそろったレース（予想の有無によらない）を seen["results"] に入れて返す
+    （write_review が、前に書いたときに結果が分かっていたレースの欠けを見る）。"""
     led = Ledger(paths.ledger_path, read_only=True) if paths.ledger_path.exists() else None
     preds = [p for p in (led.predictions() if led else []) if p["version"].startswith("live-") and _in_range(p["race_date"], month, start, end)]
     setts = [s for s in (led.settlements() if led else []) if s["version"].startswith("live-") and _in_range(s["race_key"][:10], month, start, end)]
@@ -123,6 +126,8 @@ def build_review(paths, month: str | None, start: str | None = None, end: str | 
         # その月のレースの原本を読めない（一時的に無い・壊れている）。読めた分だけで月次を作ると、結果・的中・比較を落とした
         # 中身で上書きし、目印まで今の数になって戻らない。書かずに例外にして、次の見回りでもう一度作る
         raise ReviewUnreadable(f"{len(bad)}レースの原本を読めない（{bad[0]}：{unread[bad[0]]}）"[:300])
+    if seen is not None:
+        seen["results"] = sorted(rk for rk in results if _in_range(rk[:10], month, start, end))
     review = {"month": month or f"{start}〜{end}", "races_predicted": len({p["race_key"] for p in preds}),
               "races_with_result": len({p["race_key"] for p in preds if p["race_key"] in results}),
               "versions": sorted({p["version"] for p in preds}),
@@ -196,6 +201,7 @@ REVIEW_FORMAT = 3
 # 消えた等）ので、その月は書かない（ReviewUnreadable）
 GROWING = "spchxak"
 MARKS_FILE = ".marks.json"   # data/review/ の中。月 → 月次を書いたときの、その月の月次が読むものの数（month_marks）
+RESULTS_FILE = ".results.json"   # data/review/ の中。月 → 月次を書いたときに結果がそろっていたレース（減ったら書かない）
 
 
 def settlement_counts(paths) -> dict[str, int]:
@@ -298,6 +304,14 @@ def _marks(paths) -> dict:
         return {}
 
 
+def _known_results(out: Path) -> dict:
+    try:
+        x = json.loads((out / RESULTS_FILE).read_text(encoding="utf-8"))
+        return x if isinstance(x, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def stale_months(paths) -> list[str]:
     """月次が読むもの（予想・精算・収集の目録・発走時刻・取りやめ・予定表）が変わったのに、月次がまだ書き直されていない月
     （精算・予想の直後に止まった・月次の書き込みに失敗した・手で動かす月次が書いていて待たなかった等）。
@@ -338,9 +352,20 @@ def write_review(paths, month: str | None, start: str | None = None, end: str | 
             # 収集の目録・予定表から外したレースの記録・台帳などが、前に書いたときより減っている（一時的に見えない）：
             # 欠けた記録で月次を上書きしない。JSON・HTML・目印はそのままにして、見回りは次の回にもう一度書く
             raise ReviewUnreadable(f"{month} の月次が読む記録が前に書いたときより減っている（{'、'.join(lost)}）")
-        r = build_review(paths, month, start, end)
+        seen: dict = {}
+        r = build_review(paths, month, start, end, seen)
+        if month:
+            known = _known_results(out).get(month) or []
+            gone = sorted(set(known) - set(seen.get("results") or []))
+            if gone:
+                # 前に書いたときに結果がそろっていたレースが、今は結果なしになる（目録の一部が消えたのに、同じ月の新しい取得で
+                # 件数が減らなかった等）：欠けた中身で上書きしない。結果がそろったレースは、そろったまま（pick_result）
+                raise ReviewUnreadable(f"{month} の月次で、前に結果がそろっていた{len(gone)}レースの結果が見えない（{gone[0]}）")
         path = _write_review_files(out, month or f"{start}_{end}", r)
         if month:
+            known = _known_results(out)
+            known[month] = seen.get("results") or []
+            _replace_text(out / RESULTS_FILE, json.dumps(known, ensure_ascii=False, indent=1))
             marks = _marks(paths)
             marks[month] = count
             _replace_text(out / MARKS_FILE, json.dumps(marks, ensure_ascii=False, indent=1))   # 書き終えてから目印

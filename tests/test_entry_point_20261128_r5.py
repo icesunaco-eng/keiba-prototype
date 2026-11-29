@@ -350,3 +350,24 @@ def test_card_record_without_field_size_uses_the_list(tmp_path):
     state["races"][RK]["field_size"] = 7
     _, _, inputs = wallet.live_tables(root, state, wallet._snapshots(root))
     assert not inputs[(RK, "1h")]["roster_issue"]
+
+
+def test_lost_index_hidden_by_new_records_still_keeps_the_month(tmp_path):
+    """目録の一部（結果の行）が消え、同じ月の新しい記録で行の数が前より増えていても、前に結果がそろっていたレースの結果が
+    見えなければ月次を書かない（件数だけでは見分けられない形。結果がそろったレースの一覧で見る）。"""
+    paths, root, tick, saved = _settled_month(tmp_path, "hide")
+    files = _review_files(paths) | {review.RESULTS_FILE: (paths.data_dir / "review" / review.RESULTS_FILE).read_bytes()}
+    assert json.loads(files[review.RESULTS_FILE])[MONTH] == [RK]
+    f = root / "snapshots.jsonl"
+    body = f.read_bytes()
+    keep = [x for x in body.decode("utf-8").splitlines() if '"kind": "result"' not in x]
+    f.write_text("\n".join(keep + keep) + "\n", encoding="utf-8")     # 結果の行が消え、ほかの行がその分より多く足された
+    try:
+        assert review.shrunk(json.loads(files[review.MARKS_FILE])[MONTH], review.month_marks(paths)[MONTH]) == []
+        with pytest.raises(review.ReviewUnreadable, match="結果が見えない"):
+            review.write_review(paths, MONTH)
+        assert _review_files(paths) | {review.RESULTS_FILE: (paths.data_dir / "review" / review.RESULTS_FILE).read_bytes()} == files
+    finally:
+        f.write_bytes(body)
+    review.write_review(paths, MONTH)
+    assert _saved(paths) == saved
