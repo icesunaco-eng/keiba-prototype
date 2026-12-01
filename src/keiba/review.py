@@ -33,9 +33,12 @@ HIT_K = (5, 10, 20)
 MARKS = ("食い違い", "食い違いなし", "判定できず")
 
 
-def _results(root: Path, snapshots: pd.DataFrame) -> tuple:
+def _results(paths, snapshots: pd.DataFrame | None = None) -> tuple:
     """（レース → 実際の結果, 予定表, 入力, レースの表, 原本を読めなかったレース → 理由）。レースの表は予定表と予定表から外したレース（races_archive）を重ねた
     読むだけの表（同じレースは予定表を優先）。月次のオッズの判定も、この同じ入力から作る（予定表から外れても過去の判定を消さない）。"""
+    root = paths.data_dir / "live"
+    if snapshots is None:
+        snapshots = _snapshots(root)
     state = json.loads((root / "state.json").read_text()) if (root / "state.json").exists() else {"races": {}}
     races = {}
     for x in read_jsonl(root / ARCHIVE_FILE)[0]:   # 予定表から外した（7日より前の）レースの結果も数える
@@ -133,7 +136,7 @@ def build_review(paths, month: str | None, start: str | None = None, end: str | 
         preds = [p for p in preds if sel.is_shown(*key(p))]
         setts = [s for s in setts if sel.is_counted(*key(s))]
         led.close()
-    results, state, inputs, races, unread = _results(root, snapshots)
+    results, state, inputs, races, unread = _results(paths, snapshots)
     bad = sorted(rk for rk in unread if _in_range(rk[:10], month, start, end))
     if bad:
         # その月のレースの原本を読めない（一時的に無い・壊れている）。読めた分だけで月次を作ると、結果・的中・比較を落とした
