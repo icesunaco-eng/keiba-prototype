@@ -23,7 +23,8 @@ from pathlib import Path
 
 from ..allocate import allocate
 from ..ledger import Ledger, canonical, code_hash, sha
-from .collector import deadline
+from .collector import deadline, field_size_observation
+from . import wallet
 from .wallet import ALLOC_METHODS, _snapshots, live_tables
 
 MAM_VERSION = "live-mam-v1"
@@ -240,32 +241,32 @@ def _make(root: Path, state: dict, snaps, rk: str, tp: str, held: dict | None = 
     return r, dl, _signature(snaps, rows), got[(rk, tp)]
 
 
-def _recheck(root: Path, rk: str, tp: str, dl: datetime, sig: tuple, clock):
+def _recheck(root: Path, rk: str, tp: str, dl: datetime, sig: tuple, clock, expected_size: tuple):
     """置く直前の確かめ直し（_publish_once の check）。この順に見て、置けないなら _Stale を上げる（みに💚20261127-2 の案）：
-    1. 最新の状態（state.json）：レースが消えた → gone、締切（発走時刻）が作った時と違う → changed（新しい状態で本文から作り直す）
+    1. 最新の状態（state.json）：レースが消えた → gone、締切か締切までの頭数が作った時と違う → changed（本文から作り直す）
     2. 保存したページの記録（sig が None の手の mam export は見ない）：その時点のページが作った時と違う → changed
     3. 状態をもう一度読む：ページの記録を読む間に別の見回りが発走時刻を変えていたら changed
     4. 最後に時計（clock が None の手の mam export は見ない）：最新の締切を過ぎていたら late
     時計を最後にするので、時計を見た後に長い読み取りが入らない（見直しと置く操作のあいだは、リンク1回分だけ残る）。"""
-    def deadline_now():
+    def check_state():
         r = _state(root).get("races", {}).get(rk)
         try:
-            return r, deadline(r["race_date"], r["post_time"], tp)
+            now_dl = deadline(r["race_date"], r["post_time"], tp)
         except (KeyError, TypeError, ValueError):
             raise _Stale("gone")
+        if now_dl != dl or field_size_observation(r, dl) != expected_size:
+            raise _Stale("changed")
+        return r
 
     def check():
-        r, now_dl = deadline_now()
-        if now_dl != dl:
-            raise _Stale("changed")
+        r = check_state()
         if sig is not None:
             snaps = _snapshots(root)
             s = snaps[snaps["race_key"] == rk] if len(snaps) else snaps
             rows = _material(s, r, tp)
             if rows is None or _signature(snaps, rows) != sig:
                 raise _Stale("changed")
-            if deadline_now()[1] != dl:
-                raise _Stale("changed")
+            check_state()
         if clock is not None and clock() >= dl:
             raise _Stale("late")
     return check
@@ -276,7 +277,8 @@ def _packet_text(rk: str, tp: str, r: dict, dl: datetime, inp: dict) -> str:
     packet = {
         "schema": SCHEMA_IN, "race_key": rk, "time_point": tp,
         "deadline": dl.isoformat(timespec="minutes"),
-        "race": {k: r.get(k) for k in ("race_date", "venue", "race_number", "post_time", "surface", "distance_m", "field_size", "race_name")},
+        "race": {k: r.get(k) for k in ("race_date", "venue", "race_number", "post_time", "surface", "distance_m", "field_size", "race_name")}
+        | ({"field_size": inp["field_size"]} if inp.get("field_size") is not None else {}),   # 名簿を照らした頭数（締切までに見えた値）
         "scratched_known": inp["scratched"],
         "horses": [{k: c.get(k) for k in ("horse_number", "waku", "horse_name", "sex", "age", "weight_carried",
                                           "jockey_name", "trainer_name", "sire", "dam", "damsire", "past_runs")}
@@ -339,10 +341,14 @@ def export_packets(paths, now=None, only: set | None = None, held: dict | None =
                 sig = None   # ページの変化は見ない（そのときあるページで置く）
             if clock is not None and clock() >= dl:
                 break   # 締切を過ぎた時点は置かない（まむが答えても受け付けない）
-            if _packet_path(paths, rk, tp).exists():   # 置く場所・受付で読む場所と同じ名前
-                break
-            try:   # 置く直前に確かめ直す（手の mam export は、締切は問わずに発走時刻の変化とレースが消えたかだけ見る）
-                placed = _publish_once(paths, rk, tp, _packet_text(rk, tp, r, dl, inp), check=_recheck(root, rk, tp, dl, sig, clock))
+            if _packet_path(paths, rk, tp).exists() or not wallet.input_ready(rk, tp, inp, r, wallet.prediction_clock()):
+                break   # もう置いた・その時点の取得を待つ（一度書いた入力は書き直さない）
+            if inp.get("roster_issue"):
+                break   # 出馬表の名簿が途中まで：欠けた名簿の入力は固定しない（名簿が戻れば、その時点で出す。PR #15）
+            try:   # 置く直前に、発走時刻・締切までの頭数・保存したページを確かめ直す
+                expected_size = field_size_observation(r, dl)
+                placed = _publish_once(paths, rk, tp, _packet_text(rk, tp, r, dl, inp),
+                                       check=_recheck(root, rk, tp, dl, sig, clock, expected_size))
             except _Stale as stale:
                 if stale.reason != "changed":
                     break   # 締切を過ぎた・レースが消えた
@@ -375,8 +381,15 @@ def _validate(pred: dict, state: dict, inputs: dict) -> tuple[dict, list]:
         raise Rejected("generated_at（タイムゾーン付き）が無い・読めない")
     if gen.tzinfo is None:
         raise Rejected("generated_at にタイムゾーンが無い")
+    from .. import official
+    if wallet.prediction_clock() > official.save_limit(rk, tp, r["post_time"]):
+        raise Rejected(f"受付の期限（締切＋{official.GRACE_MINUTES}分）を過ぎて届いた")
     if gen > dl:
         raise Rejected(f"締切後の予想（締切 {dl:%H:%M}・作成 {gen.astimezone(dl.tzinfo):%H:%M}）")
+    if inputs[(rk, tp)].get("roster_changed"):
+        raise Rejected("締切までに一覧の頭数が変わり、そろった名簿を取り直していない")
+    if not wallet.input_ready(rk, tp, inputs[(rk, tp)], r, wallet.prediction_clock()):
+        raise Rejected("その時点の材料（出馬表・オッズ）を取る前に届いた")
     nums = {c["horse_number"] for c in inputs[(rk, tp)]["card"]}
     ranking = [int(x) for x in pred.get("ranking", [])]
     if ranking and (len(set(ranking)) != len(ranking) or not set(ranking) <= nums):
