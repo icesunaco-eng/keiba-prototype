@@ -43,12 +43,30 @@ def deadline(race_date: str, post_time: str, tp: str) -> datetime:
 REFRESH_MINUTES = 30
 ARCHIVE_FILE = "races_archive.jsonl"   # 予定表から外したレースの記録（追記だけ）
 KEEP_FIELDS = ("post_time", "field_size", "race_name", "surface", "distance_m")   # 一覧の再取得で欠けても前の値を残す欄
-ARCHIVE_FIELDS = ("race_date", "venue", "race_number", "race_name", "post_time", "field_size", "surface", "distance_m")
+ARCHIVE_FIELDS = ("race_date", "venue", "race_number", "race_name", "post_time", "field_size", "field_size_history",
+                  "surface", "distance_m")
 POST_FILE = "post_times.jsonl"   # 発走時刻がいつ分かった・変わったか（追記だけ）。締切はこの記録で決める
 CANCEL_FILE = "cancellations.jsonl"   # JRAが発表したレースの取りやめ（追記だけ）
 LIVE_RETRY_MINUTES = 30   # 同じ精算の失敗が続くときに、やり直す間隔
 NOTICE_MINUTES = 30   # 取りやめのお知らせ（ニュースの月別一覧）を見に行く間隔
 ODDS_TABS = {"win": ("単勝",), "trio": ("3連複", "３連複")}
+
+
+def field_size_observation(race: dict, cutoff: datetime) -> tuple[datetime | None, int | None]:
+    """締切までに確認した最後の一覧頭数。古い状態に観測の記録がなければ時刻は補わない。"""
+    for stamp, size in reversed(race.get("field_size_history") or []):
+        observed = datetime.fromisoformat(stamp)
+        if observed <= cutoff:
+            return observed, size
+    return None, None
+
+
+def _remember_field_size(race: dict, history, size, now: datetime):
+    history = history or []
+    if size and (not history or size != history[-1][1]):
+        history = [*history, [now.isoformat(timespec="seconds"), size]]
+    if history:
+        race["field_size_history"] = history
 
 
 def _ends_without_newline(path: Path) -> bool:
@@ -112,27 +130,12 @@ def read_jsonl(path: Path) -> tuple[list[dict], int]:
 
 def result_issue(page: str, field_size) -> str | None:
     """結果のページがまだそろっていない理由（精算と同じ判定。払戻の欠けも含む）。そろっていれば None。"""
-    from ..settle import result_problem, winning_combos
+    from ..settle import result_snapshot_problem
     try:
         parsed = jra.parse_result(page)
     except Exception as exc:
         return f"結果のページを読めない：{exc!r}"
-    if parsed.get("page_incomplete"):
-        return "結果のページが最後まで届いていない"
-    rows = parsed["rows"]
-    if not rows:
-        return "結果の行が無い"
-    finished = [(x["horse_number"], x["finish_position"]) for x in rows if x["status"] == "finished"]
-    scratched = {x["horse_number"] for x in rows if x["status"] in ("withdrawn", "excluded")}
-    payouts = {x["combo"]: x["payout_yen"] for x in parsed.get("trio_payouts", [])}
-    problem = result_problem(finished, len(finished), scratched, payouts, len(rows), field_size,
-                             [x["horse_number"] for x in rows])
-    if problem:
-        return problem
-    winners = winning_combos(finished)
-    if winners and not winners <= set(payouts):
-        return "三連複の払戻がまだそろっていない"
-    return None
+    return result_snapshot_problem(parsed, field_size)
 
 
 def load_cancellations(path: Path) -> list[dict]:
@@ -364,7 +367,9 @@ class Collector:
                     rk = f"{meeting['race_date']}|{meeting['venue']}|{r['race_number']}"
                     prev = self.state["races"].get(rk, {})
                     # 一覧の一部の欄だけ読めなかったとき（None）は、前に確かめた値（頭数・発走時刻など）を消さない
+                    size = r.get("field_size")
                     r = {**r, **{k: prev[k] for k in KEEP_FIELDS if r.get(k) is None and prev.get(k) is not None}}
+                    _remember_field_size(r, prev.get("field_size_history"), size, self.now())
                     self.state["races"][rk] = {**r, "race_date": meeting["race_date"], "venue": meeting["venue"],
                                                "kai": meeting.get("kai"), "nichi": meeting.get("nichi"), "list_cname": cname,
                                                "known_at": prev.get("known_at", self.now().isoformat(timespec="seconds"))}
@@ -385,10 +390,13 @@ class Collector:
                 continue
             post = datetime.fromisoformat(f"{r['race_date']}T{r['post_time']}:00+09:00")
             for tp, (a, b) in WINDOWS.items():
-                taken = self.state["taken"].get(f"{rk}|{tp}")
-                if taken and not (tp != "result" and _earlier(taken, post + timedelta(minutes=a))):
-                    continue   # 取ったのが今の時間帯より前（あとで発走時刻が遅くなった）なら、新しい時間帯で取り直す
                 if post + timedelta(minutes=a) <= now < post + timedelta(minutes=b):
+                    taken = self.state["taken"].get(f"{rk}|{tp}")
+                    changed, _ = field_size_observation(r, now) if tp != "result" else (None, None)
+                    if taken and not (tp != "result" and
+                                      (_earlier(taken, post + timedelta(minutes=a)) or
+                                       (changed is not None and _earlier(taken, changed)))):
+                        continue   # 時間帯か一覧頭数が変わった時点だけ、締切内に取り直す
                     out.append((rk, tp))
         return sorted(out, key=lambda x: (self.state["races"][x[0]]["post_time"], x[0]))
 
@@ -408,6 +416,7 @@ class Collector:
         page = self.client.get("/JRADB/accessD.html", r["list_cname"])
         fresh = {x["race_number"]: x for x in jra.parse_race_list(page)["races"]}.get(r["race_number"], {})
         r.update({k: v for k, v in fresh.items() if v})
+        _remember_field_size(r, r.get("field_size_history"), fresh.get("field_size"), self.now())
         if tp != "result" and not self._in_window(rk, r, tp):
             # 取り直した一覧で発走時刻が変わり、今はこの時点の取得の時間帯の外になった：取らずに、新しい時間帯で取る
             self._write_state()
@@ -524,10 +533,12 @@ class Collector:
             for tp, (a, b) in WINDOWS.items():
                 key = f"{rk}|{tp}"
                 taken = self.state["taken"].get(key)
-                if taken and tp != "result" and (_earlier(taken, post + timedelta(minutes=a))
-                                                 or _later(taken, post + timedelta(minutes=b))):
-                    # 取ったのが今の時間帯の外（あとで発走時刻が遅くなった・早くなった）：新しい時間帯で取れていなければ取り損ね
-                    taken = None
+                if taken and tp != "result":
+                    opens, closes = post + timedelta(minutes=a), post + timedelta(minutes=b)
+                    changed, _ = field_size_observation(r, closes)
+                    if _earlier(taken, opens) or _later(taken, closes) or (changed and _earlier(taken, changed)):
+                        # 時間帯の外と、締切までに頭数が変わる前の取得は取り損ねとして扱う
+                        taken = None
                 if not taken and now >= post + timedelta(minutes=b) and known <= post + timedelta(minutes=a):
                     out.append(key)
         return out

@@ -60,7 +60,7 @@ def prediction_rows(conn) -> list[tuple]:
             if is_live(r[2], r[3])]
 
 
-def post_times(root: Path, keys) -> dict[str, str]:
+def post_times(root: Path, keys, snapshots=None) -> dict[str, str]:
     """発走時刻。予定表 → 収集が残した過去の記録 → 出馬表の原本、の順に探す。"""
     from .live.collector import ARCHIVE_FILE, read_jsonl
 
@@ -84,11 +84,11 @@ def post_times(root: Path, keys) -> dict[str, str]:
     for rk, r in (current.items() if isinstance(current, dict) else []):
         put(rk, (r or {}).get("post_time") if isinstance(r, dict) else None)   # 予定表の値を優先（今までどおり）
     missing = set(keys) - set(found)
-    if missing and (root / "snapshots.jsonl").exists():
+    if missing:
         from .app.data import card_post_time
         from .live.wallet import _read, _snapshots
         try:
-            snaps = _snapshots(root)
+            snaps = _snapshots(root) if snapshots is None else snapshots
             for rk in missing:
                 cards = snaps[(snaps["race_key"] == rk) & (snaps["kind"] == "card")]
                 if not len(cards):
@@ -155,16 +155,16 @@ def record_tuples(df) -> list[tuple]:
             for k, at, r, b in zip(df["kind"], df["fetched_at"], rnd, bad)]
 
 
-def card_observations(root: Path, keys) -> dict[str, list]:
+def card_observations(root: Path, keys, snapshots=None) -> dict[str, list]:
     """発走時刻の記録が無いレースの（分かった時刻, 発走時刻）を、保存した出馬表から読む（取得した順）。"""
     from .app.data import card_post_time
     from .live.wallet import _read, _snapshots
 
     out: dict[str, list] = {}
-    if not keys or not (root / "snapshots.jsonl").exists():
+    if not keys:
         return out
     try:
-        snaps = _snapshots(root)
+        snaps = _snapshots(root) if snapshots is None else snapshots
         cards = snaps[(snaps["kind"] == "card") & snaps["race_key"].isin(list(keys))]
         for _, rec in cards.iterrows():
             at = _moment(rec.get("fetched_at"))
@@ -201,17 +201,17 @@ def recorded_posts(root: Path) -> dict[str, list]:
     return out
 
 
-def post_history(root: Path, keys) -> dict[str, list]:
+def post_history(root: Path, keys, snapshots=None) -> dict[str, list]:
     # 「穴埋めが終わった」印を、記録より先に読む。印は記録を書き終えてから立つので、先に印が立っていれば記録はそろっている。
     # 記録を読んだ後に印を読むと、その間に見回りが穴埋めを終えたとき、途中の記録を「そろった」と取り違える
     filled = _history_filled(root)
     out = recorded_posts(root)
     if filled:
-        out.update(card_observations(root, set(keys) - set(out)))   # 記録を始める前のレースは原本から
+        out.update(card_observations(root, set(keys) - set(out), snapshots))   # 記録を始める前のレースは原本から
         return out
     # 収集の初回の穴埋めがまだ終わっていない（途中で止まった・まだ動いていない）：記録が一部だけのことがあるので、
     # 全部のレースで出馬表の原本の観測を足し合わせる（見回りより先に画面が読んでも、発走時刻と成績を変えない）
-    for rk, obs in card_observations(root, set(keys)).items():
+    for rk, obs in card_observations(root, set(keys), snapshots).items():
         out[rk] = sorted(set(out.get(rk, [])) | set(obs), key=lambda x: x[0])
     return out
 
@@ -235,17 +235,15 @@ def known_post(seen: list | None, at: datetime, final: str | None) -> str | None
     return out
 
 
-def capture_records(root: Path) -> dict[tuple, list]:
+def capture_records(root: Path, snapshots=None) -> dict[tuple, list]:
     """(レース, 時点) → （種類, 取得時刻, 取得の回, 途中か）の並び。目録が読めなければ空（＝材料は締切までそろわなかった扱い）。
     途中のページ・未発表と出ていない未発売の印は material が材料に数えない（見回りも取り直す）。途中の記録も残すのは、
     いちばん新しい取得の回が途中かどうかを見るため。"""
     from .live.wallet import _snapshots
 
     out: dict[tuple, list] = {}
-    if not (root / "snapshots.jsonl").exists():
-        return out
     try:
-        snaps = _snapshots(root)
+        snaps = _snapshots(root) if snapshots is None else snapshots
         for (rk, tp), rec in zip(zip(snaps["race_key"], snaps["time_point"]), record_tuples(snaps)):
             if isinstance(rk, str) and isinstance(tp, str):
                 out.setdefault((rk, tp), []).append(rec)
@@ -298,9 +296,11 @@ def select(rows: list[tuple], posts: dict[str, str], records: dict[tuple, list],
     return sel
 
 
-def load(conn, root: Path) -> Selection:
+def load(conn, root: Path, *, snapshots=None) -> Selection:
+    """月次では、集計に使うものと同じ収集目録で正式の予想を選ぶ。"""
     rows = prediction_rows(conn)
     if not rows:
         return select(rows, {}, {})
     keys = {r[0] for r in rows}
-    return select(rows, post_times(root, keys), capture_records(root), post_history(root, keys))
+    return select(rows, post_times(root, keys, snapshots), capture_records(root, snapshots),
+                  post_history(root, keys, snapshots))

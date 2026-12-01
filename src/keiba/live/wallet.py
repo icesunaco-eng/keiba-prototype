@@ -33,9 +33,9 @@ from ..ledger import Ledger, canonical, code_hash, sha
 from ..models import rule_v1
 from ..models.trio import fit_calibration
 from ..integrate import pool
-from ..settle import missing_payouts, result_problem, settle_trio
+from ..settle import missing_payouts, result_problem, result_snapshot_problem, settle_trio
 from . import jra
-from .collector import CAPTURE_LEAD_MIN, DEADLINE_MIN, deadline
+from .collector import CAPTURE_LEAD_MIN, DEADLINE_MIN, deadline, field_size_observation
 
 WALLET_METHODS = ("ml_lgbm", "ml_market")
 # あいす統合（別枠の参考予想）。重みは あいすの回答（2026-11-19）どおり固定。市場のみが比べる基準
@@ -78,6 +78,8 @@ def _snapshots(root: Path) -> pd.DataFrame:
                 pos = nxt
                 continue
             if isinstance(rec, dict):
+                if rec.get("kind") == "card" and "field_size" in rec and rec["field_size"] is None:
+                    rec["field_size"] = 0   # 取得時に頭数が不明。列が無い旧記録とは区別する
                 rows.append(rec)  # ページの無い記録（odds_unavailable など）も今までどおり残す
             else:
                 bad += 1
@@ -116,14 +118,20 @@ def pick_result(root: Path, res: pd.DataFrame, field_size) -> dict:
     いちばん新しい取得がそろった結果ならそれ（訂正もこれで入る）。途中なら、それより前にそろった結果があればそれを使い、
     newer_incomplete に理由を入れる（精算はしない。完全な結果を確かめた後に途中の結果を取り直しても、画面・月次を
     後戻りさせない）。そろった結果が1つも無ければ、いちばん新しい取得（今までどおり結果待ち）。"""
-    latest = jra.parse_result(_read(root, res.iloc[-1]))
-    if result_ready(latest, field_size):
+    def complete(rec, parsed):
+        incomplete = rec.get("incomplete")
+        return not (isinstance(incomplete, str) and incomplete) and result_snapshot_problem(parsed, field_size) is None
+
+    latest_rec = res.iloc[-1]
+    latest = jra.parse_result(_read(root, latest_rec))
+    if complete(latest_rec, latest):
         return latest
     for i in range(len(res) - 2, -1, -1):
-        older = jra.parse_result(_read(root, res.iloc[i]))   # 前の原本が壊れていれば例外（そのレースを保留）
-        if result_ready(older, field_size):
-            return dict(older, newer_incomplete=f"{res.iloc[-1]['fetched_at']} の取り直しが途中（"
-                                                  f"{res.iloc[i]['fetched_at']} にそろった結果を使う。精算は保留）")
+        older_rec = res.iloc[i]
+        older = jra.parse_result(_read(root, older_rec))   # 前の原本が壊れていれば例外（そのレースを保留）
+        if complete(older_rec, older):
+            return dict(older, newer_incomplete=f"{latest_rec['fetched_at']} の取り直しが途中（"
+                                                  f"{older_rec['fetched_at']} にそろった結果を使う。精算は保留）")
     return latest
 
 
@@ -245,7 +253,10 @@ def _write_held(root: Path, held: dict):
 
 
 def result_ready(res: dict, field_size) -> bool:
-    """結果のページがそろっていて、精算・的中の集計に使えるか（仮想財布と月次の振り返りが同じ判定を使う）。"""
+    """着順が精算・的中の集計に使えるか。個々の買い目の払戻は別途確認する。
+
+    原本全体を取得済みとみなす `result_snapshot_problem` では、当たり得る組の払戻も検査する。
+    """
     rows = res.get("rows") or []
     if not rows or res.get("page_incomplete"):
         return False
@@ -316,12 +327,17 @@ def live_tables(root: Path, state: dict, snaps: pd.DataFrame, held: dict | None 
                 if tp == "15m" and not (len(win) or len(trio)):
                     continue  # 15分前は配分の見直しだけ。新しいオッズが無ければ作らない
                 active = [int(c["horse_number"]) for c in card]  # 出走馬（取消を除く）。オッズの組はこれとぴったり照らす
-                # 名簿は、その出馬表を取ったときの一覧の頭数で照らす（取得の記録に残した値。締切の後に一覧だけ直っても、
-                # 締切までにそろわなかった名簿をそろったことにしない。値の無い前の版の記録は今の一覧の頭数）
+                # 取得時の頭数で名簿を照らし、締切までに一覧の頭数が動いたら同じ回で取り直す。
+                # 締切後の訂正は過去の名簿に足さない。取得時の欄が無い旧記録は従来の頭数で照らす。
                 seen_size = cards.iloc[-1].get("field_size") if "field_size" in cards.columns else None
                 seen_size = int(seen_size) if _known(seen_size) else r.get("field_size")
                 card_issue = roster = roster_issue(card_all, seen_size)
                 card_at = datetime.fromisoformat(cards.iloc[-1]["fetched_at"])
+                observed_at, observed_size = field_size_observation(r, dl)
+                roster_changed = observed_at is not None and observed_at >= card_at and observed_size != seen_size
+                if roster_changed:
+                    roster = roster or f"締切までに一覧の頭数が変わった（出馬表 {seen_size}・一覧 {observed_size}）"
+                    card_issue = roster
                 opens = dl - timedelta(minutes=CAPTURE_LEAD_MIN)
                 if not card_issue and card_at < opens:
                     # 出馬表が取得の時間帯より前（一覧の出馬表リンクが欠けた・発走時刻が後で変わった等）：その後の取消を
@@ -347,11 +363,13 @@ def live_tables(root: Path, state: dict, snaps: pd.DataFrame, held: dict | None 
                     page = _read(root, trio_rec)
                     t = jra.parse_trio_odds(page, active)
                     t["odds_time"] = jra.parse_odds_time(page)
-                inputs[(rk, tp)] = {"card": card, "scratched": scratched, "win": w, "trio": t, "captured": captured,
+                inputs[(rk, tp)] = {"card": card, "scratched": scratched, "win": w, "trio": t,
+                                    "captured": captured and not roster_changed,
                                     "gate": _with_card_issue(odds_gate(t, trio_rec, r, tp) if tp != "24h" or trio_rec is not None else
                                                              {"pass": False, "reasons": ["前日はオッズを使わない（未発売のことが多い）"]},
                                                              card_issue),
                                     "roster_issue": roster,   # 名簿そのものの問題（まむの入力はこれがあると出さない）
+                                    "roster_changed": roster_changed,
                                     "field_size": seen_size,  # 名簿を照らした一覧の頭数（まむの入力にもこれを書く）
                                     "card_fetched_at": cards.iloc[-1]["fetched_at"],
                                     "snapshots": [cards.iloc[-1]["sha256"], *win["sha256"].tolist()[-1:], *trio["sha256"].tolist()[-1:]]}

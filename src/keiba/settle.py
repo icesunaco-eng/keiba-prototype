@@ -95,6 +95,25 @@ def result_problem(finished: list, finishers: int, scratched, payouts, rows: int
     return None
 
 
+def result_snapshot_problem(parsed: dict, field_size) -> str | None:
+    """原本の着順と三連複の払戻が、取得済みの結果として扱えるかを調べる。"""
+    if parsed.get("page_incomplete"):
+        return "結果のページが最後まで届いていない"
+    rows = parsed["rows"]
+    if not rows:
+        return "結果の行が無い"
+    finished = [(r["horse_number"], r["finish_position"]) for r in rows if r["status"] == "finished"]
+    scratched = {r["horse_number"] for r in rows if r["status"] in ("withdrawn", "excluded")}
+    payouts = {p["combo"]: p["payout_yen"] for p in parsed["trio_payouts"]}
+    problem = result_problem(finished, len(finished), scratched, payouts, len(rows), field_size,
+                             [r["horse_number"] for r in rows])
+    if problem:
+        return problem
+    if not winning_combos(finished) <= payouts.keys():
+        return "三連複の払戻がまだそろっていない"
+    return None
+
+
 def settle_trio(stakes: dict, finishers: int, scratched: set, payouts: dict | None) -> Settlement:
     """stakes: 組 → 円 / finishers: 完走頭数 / scratched: 取消・除外の馬番 / payouts: 組 → 100円あたり払戻。"""
     total = sum(stakes.values())
