@@ -390,6 +390,10 @@ def _transient(exc) -> bool:
     return isinstance(exc, sqlite3.OperationalError) and any(w in str(exc).lower() for w in ("locked", "busy"))
 
 
+def _ledger_retry_reason(exc) -> str:
+    return f"台帳が一時的に使えない（{type(exc).__name__}: {exc}）。次の見回りでやり直す"
+
+
 def _horse(x, what) -> int:
     """馬番は整数だけ（mam-format.md 2章。文字列・真偽値・小数は断る）。"""
     if isinstance(x, bool) or not isinstance(x, int):
@@ -558,7 +562,13 @@ def _import_data(paths, data, ctx, received: datetime | None = None, redo: dict 
     state, inputs = ctx
     preds = data if isinstance(data, list) else [data]
     when = (received or wallet.prediction_clock()).isoformat()
-    led = Ledger(paths.ledger_path)
+    try:
+        led = Ledger(paths.ledger_path)
+    except sqlite3.OperationalError as exc:
+        if not _transient(exc):
+            raise
+        led = None
+        open_retry_reason = _ledger_retry_reason(exc)
     ok, already, rejected, pending = 0, 0, [], []
     try:
         for i, pred in enumerate(preds):
@@ -566,6 +576,9 @@ def _import_data(paths, data, ctx, received: datetime | None = None, redo: dict 
                 continue   # 前の見回りで決着した予想（受け付けた・断った）は、そのまま
             ident = {"race_key": pred.get("race_key") if isinstance(pred, dict) else None,
                      "time_point": pred.get("time_point") if isinstance(pred, dict) else None}
+            if led is None:
+                pending.append({"item": i, **ident, "kind": "retry", "reason": open_retry_reason})
+                continue
             try:
                 rk, tp = ident["race_key"], ident["time_point"]
                 mine = sha(canonical(pred))[:16]
@@ -604,12 +617,12 @@ def _import_data(paths, data, ctx, received: datetime | None = None, redo: dict 
             except Exception as exc:
                 _rollback(led)
                 if _transient(exc):
-                    pending.append({"item": i, **ident, "kind": "retry",
-                                    "reason": f"台帳が一時的に使えない（{type(exc).__name__}: {exc}）。次の見回りでやり直す"})
+                    pending.append({"item": i, **ident, "kind": "retry", "reason": _ledger_retry_reason(exc)})
                 else:   # 想定外でも、その1件だけ断って続ける
                     rejected.append({**ident, "reason": f"検証できなかった（{type(exc).__name__}）"})
     finally:
-        led.close()
+        if led is not None:
+            led.close()
     return {"accepted": ok, "already_accepted": already, "rejected": rejected, **({"pending": pending} if pending else {})}
 
 

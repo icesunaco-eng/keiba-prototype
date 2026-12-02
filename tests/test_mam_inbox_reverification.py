@@ -3,7 +3,7 @@ import io
 import json
 import os
 import sqlite3
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -394,6 +394,31 @@ def test_a_pending_reply_holds_integration_even_if_its_receipt_cannot_be_written
     env.locked = False
     second = env.tick("14:44:00")
     assert second["saved"] == 0 and second["mam_inbox"]["accepted"] == 1
+    assert _int_rows(env.paths)[env.key]["formal_probability"]
+
+
+def test_a_lock_opening_the_ledger_keeps_the_reply_pending(quiet_held_reply, monkeypatch):
+    env = quiet_held_reply
+    env.locked = False
+    with closing(Ledger(env.paths.ledger_path)):
+        pass
+    connect = sqlite3.connect
+    take = cli._take_inbox
+
+    def take_during_lock(*args):
+        with closing(connect(env.paths.ledger_path, timeout=0)) as writer, monkeypatch.context() as m:
+            writer.execute("BEGIN EXCLUSIVE")
+            m.setattr(sqlite3, "connect", lambda *a, **kw: connect(*a, timeout=0, **kw))
+            return take(*args)
+
+    with monkeypatch.context() as m:
+        m.setattr(cli, "_take_inbox", take_during_lock)
+        assert env.tick("14:41:00")["mam_inbox"]["pending"] == 1
+    receipt = _result(env.results, env.reply.name)
+    assert receipt["pending"][0]["kind"] == "retry"
+    assert datetime.fromisoformat(receipt["received_at"]) == datetime.fromisoformat("2025-08-30T14:39:30+09:00")
+    assert env.key not in _int_rows(env.paths)
+    assert env.tick("14:44:00")["mam_inbox"]["accepted"] == 1
     assert _int_rows(env.paths)[env.key]["formal_probability"]
 
 
