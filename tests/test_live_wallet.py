@@ -314,6 +314,7 @@ def test_mam_partial_trios_are_reference_only(tmp_path):
         f = tmp_path / "mam.json"
         f.write_text(json.dumps({"schema": "keiba-mam-prediction-v1", "race_key": RK, "time_point": "1h",
                                  "generated_at": "2025-08-30T14:35:00+09:00", "trios": [{"combo": "1-2-3", "p": 0.3}]}))
+        _placed(f, "2025-08-30T14:36:00+09:00")   # 締切（14:40）までに置いた
         assert import_predictions(paths, f)["accepted"] == 1
         run_live(paths)
         led = Ledger(paths.ledger_path, read_only=True)
@@ -1064,6 +1065,14 @@ def test_mam_probability_must_be_finite(tmp_path, monkeypatch, ps, ok):
 RK2 = "2025-08-30|東京|12"
 
 
+def _placed(f, when: str):
+    """置いた時刻（更新時刻）をそろえる。統合に入るのは、締切までに置いたまむの予想だけ（みに💚20261202-8 重大1）。
+    試験の時計（conftest）は締切の後の 14:45 なので、置いた時刻を書かないと「締切後に届いた」扱いになる。"""
+    import os
+    t = datetime.fromisoformat(when).timestamp()
+    os.utime(f, (t, t))
+
+
 def _two_races(tmp_path, monkeypatch, trio=None):
     orig = jra.parse_card
     monkeypatch.setattr(jra, "parse_card",
@@ -1083,7 +1092,9 @@ def _stored_mam(paths, **change):
                "trios": [{"combo": "1-2-3", "p": 1.0}], "trios_all": {"1-2-3": 1.0}, "complete": False, "confidence": "Z",
                "allocation": {a: {"status": "allocated", "stakes": {"1-2-3": 100}, "total": 100}
                               for a in ("equal_payout", "ev_weighted", "kelly")},
-               "period": "live", "issued_horses": list(range(1, N + 1)), **change}
+               "period": "live", "issued_horses": list(range(1, N + 1)),
+               # 今の受付は届いた時刻を残す（統合に入るのは締切までに届いた予想だけ。ここでは締切の前に届いたもの）
+               "received_at": "2025-08-30T14:30:00+09:00", **change}
     led = Ledger(paths.ledger_path)
     led.add_prediction(RK, "1h", "text_ai", "live-mam-v1", payload, "i", "mam", "old")
     led.commit()
@@ -1142,6 +1153,7 @@ def test_accepted_mam_probs_pass_saved_check(tmp_path, monkeypatch, small, forma
     f = tmp_path / "p.json"
     f.write_text(json.dumps({"schema": "keiba-mam-prediction-v1", "race_key": RK, "time_point": "1h",
                              "generated_at": "2025-08-30T14:35:00+09:00", **body}))
+    _placed(f, "2025-08-30T14:36:00+09:00")   # 締切（14:40）までに置いた
     assert import_predictions(paths, f)["accepted"] == 1
     run_live(paths)
     led = Ledger(paths.ledger_path, read_only=True)
@@ -1319,6 +1331,7 @@ def test_answer_to_an_eight_horse_packet_accepted_after_a_scratch_is_not_formal(
     f.write_text(json.dumps({"schema": "keiba-mam-prediction-v1", "race_key": RK, "time_point": "1h",
                              "generated_at": "2025-08-30T14:35:00+09:00",
                              "trios": [{"combo": c, "p": 1 / 35} for c in _combos(N - 1)]}))
+    _placed(f, "2025-08-30T14:36:00+09:00")   # 締切（14:40）までに置いた
     assert import_predictions(paths, f)["accepted"] == 1
     run_live(paths)
     rows = _int_rows(paths)
@@ -1339,6 +1352,7 @@ def test_answer_to_a_seven_horse_packet_is_formal(tmp_path, monkeypatch):
     f.write_text(json.dumps({"schema": "keiba-mam-prediction-v1", "race_key": RK, "time_point": "1h",
                              "generated_at": "2025-08-30T14:35:00+09:00",
                              "trios": [{"combo": c, "p": 1 / 35} for c in _combos(N - 1)]}))
+    _placed(f, "2025-08-30T14:36:00+09:00")   # 締切（14:40）までに置いた
     assert import_predictions(paths, f)["accepted"] == 1
     run_live(paths)
     it = _int_rows(paths)[(RK, "1h", "int_market_ml_mam")]
@@ -1415,6 +1429,7 @@ def test_complete_flag_is_judged_on_the_issued_roster(tmp_path, monkeypatch):
     f.write_text(json.dumps({"schema": "keiba-mam-prediction-v1", "race_key": RK, "time_point": "1h",
                              "generated_at": "2025-08-30T14:35:00+09:00",
                              "trios": [{"combo": c, "p": 1 / 35} for c in _combos(N - 1)]}))
+    _placed(f, "2025-08-30T14:36:00+09:00")   # 締切（14:40）までに置いた
     assert import_predictions(paths, f)["accepted"] == 1
     led = Ledger(paths.ledger_path, read_only=True)
     row = next(p for p in led.predictions() if p["method"] == "text_ai")
@@ -1441,6 +1456,7 @@ def test_mam_integration_matches_the_agreement_in_every_order(tmp_path, monkeypa
     f = tmp_path / "p.json"
     f.write_text(json.dumps({"schema": "keiba-mam-prediction-v1", "race_key": RK, "time_point": "1h",
                              "generated_at": "2025-08-30T14:35:00+09:00", "trios": [{"combo": c, "p": 1 / len(keys)} for c in keys]}))
+    _placed(f, "2025-08-30T14:36:00+09:00")   # 締切（14:40）までに置いた
     accepted = import_predictions(paths, f)["accepted"]
     if scratch_at == "before_run":
         _scratch_eight(col)
@@ -1500,6 +1516,7 @@ def test_stale_answer_after_racing_exports_stays_reference(tmp_path, monkeypatch
     f.write_text(json.dumps({"schema": "keiba-mam-prediction-v1", "race_key": RK, "time_point": "1h",
                              "generated_at": "2025-08-30T14:35:00+09:00",
                              "trios": [{"combo": c, "p": 1 / 35} for c in _combos(N - 1)]}))
+    _placed(f, "2025-08-30T14:36:00+09:00")   # 締切（14:40）までに置いた
     assert import_predictions(paths, f)["accepted"] == 1
     run_live(paths)
     rows = _int_rows(paths)
@@ -1858,9 +1875,12 @@ def test_mam_inbox_marks_live_needed(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_notify", lambda *a: told.append(a))
     out = {}
     cli._take_inbox(paths, col, out)
-    assert "mam_inbox_error" in out and not col.state.get("live_pending")
+    # 結果・控えを書けなくても、受け付けた回に予想・統合を動かす印を立てる（みに💚20261202-8 要修正2）
+    assert "mam_inbox_error" in out and col.state.get("live_pending")
+    col.state["live_pending"] = False   # 印を使った（予想・統合が動いた）後の状態にする
     cli._take_inbox(paths, col, {})
     assert len(told) == 1   # 同じ失敗は1回だけ知らせる
+    col.state["live_pending"] = False
     monkeypatch.setattr(mam, "_write_atomic", real)
     out = {}
     cli._take_inbox(paths, col, out)
@@ -1882,7 +1902,7 @@ def test_integration_takes_mam_before_deadline(tmp_path):
         led.close()
         assert "int_market_ml_mam" not in methods and "int_market_ml" in methods
         _put(inbox, "a.json", dict(BASE, trios=[{"combo": "-".join(map(str, x)), "p": 1 / 56}
-                                                for x in combinations(range(1, N + 1), 3)]))
+                                                for x in combinations(range(1, N + 1), 3)]), when="2025-08-30T14:37:00+09:00")
         assert import_inbox(paths)["accepted"] == 1
         run_live(paths, now=datetime(2025, 8, 30, 14, 38, tzinfo=JST))
         led = Ledger(paths.ledger_path, read_only=True)
@@ -1899,3 +1919,280 @@ def test_mam_example_file_is_accepted_shape():
     ex = json.loads((Path(__file__).parent.parent / "docs" / "requests" / "mam-prediction-example.json").read_text())
     assert ex["schema"] == SCHEMA_OUT and set(ex) <= ALLOWED_KEYS
     assert all(set(t) <= {"combo", "p"} for t in ex["trios"])
+
+
+# ---- みに💚20261202-8（と 💚20261202-1）の指摘。どれも同じ 8083c87 への指摘
+ALL56 = [{"combo": "-".join(map(str, x)), "p": 1 / 56} for x in combinations(range(1, N + 1), 3)]
+
+
+@pytest.mark.parametrize("placed,used", [("14:39:59", True), ("14:40:00", True), ("14:40:01", False)])
+def test_mam_placed_after_the_deadline_is_accepted_but_not_integrated(tmp_path, placed, used):
+    """重大1：締切（14:40）より後に置いた予想は、受け付けても統合に入れない（仮想配分もしない）。
+    締切までに置いた予想は、締切の後の見回りで取り込んでも統合に入る（置いた時刻＝ファイルの更新時刻で見る）。"""
+    from keiba.live.mam import import_inbox
+    orig = _with_ids()
+    try:
+        paths, col, inbox, res = _inbox(tmp_path)
+        _put(inbox, "a.json", dict(BASE, generated_at="2025-08-30T14:39:00+09:00", trios=ALL56),
+             when=f"2025-08-30T{placed}+09:00")
+        assert import_inbox(paths)["accepted"] == 1   # 試験の時計は 14:45（受付の期限 14:50 の前）
+        assert _result(res, "a.json")["received_at"] == f"2025-08-30T{placed}+09:00"
+        run_live(paths, now=datetime(2025, 8, 30, 14, 45, tzinfo=JST))
+        it = _int_rows(paths)[(RK, "1h", "int_market_ml_mam")]
+        assert ("mam" in it["inputs_used"]) == used and bool(it["formal_probability"]) == used
+        if not used:
+            assert any("締切" in r and "統合に使わない" in r for r in it["reasons"])
+            assert all(not a["stakes"] for a in it["allocation"].values())
+    finally:
+        jra.parse_card = orig
+
+
+def test_saved_mam_without_a_readable_arrival_time_is_not_integrated(tmp_path, monkeypatch):
+    """重大1：届いた時刻が読めない保存行は、締切後に届いたものとして統合に入れない（入れない側に倒す）。"""
+    paths, col = _two_races(tmp_path, monkeypatch)
+    _stored_mam(paths, trios_all=_uniform(_combos(N)), complete=True, received_at=None)
+    run_live(paths)
+    it = _int_rows(paths)[(RK, "1h", "int_market_ml_mam")]
+    assert "mam" not in it["inputs_used"] and not it["formal_probability"]
+
+
+@pytest.mark.parametrize("how", ["vanished", "unopenable", "huge_int", "deep"])
+def test_one_bad_inbox_file_does_not_stop_the_others(tmp_path, monkeypatch, how):
+    """重大2：1つのファイルが消えた・開けない・解析できなくても、ほかのファイルはその回に受け付ける。"""
+    from keiba.live import mam
+    paths, col, inbox, res = _inbox(tmp_path)
+    _put(inbox, "a.json", GOOD)
+    _put(inbox, "z.json", GOOD)
+    real = mam._read_stable
+    if how in ("vanished", "unopenable"):
+        def broken(f):
+            if f.name == "a.json":
+                if how == "vanished":
+                    f.rename(f.with_suffix(".moved"))
+                    return real(f)
+                raise PermissionError(13, "Permission denied", str(f))
+            return real(f)
+        monkeypatch.setattr(mam, "_read_stable", broken)
+    else:
+        _put(inbox, "a.json", '{"p":' + "1" * 5000 + "}" if how == "huge_int" else "[" * 100000 + "]" * 100000)
+    out = mam.import_inbox(paths)
+    assert "errors" not in out
+    assert out["accepted"] == 1 and _result(res, "z.json")["accepted"] == 1   # 正常なファイルは同じ回に受け付けた
+    if how == "huge_int":
+        assert out["unreadable"] == 1 and "JSON として読めない" in _result(res, "a.json")["unreadable"]
+    elif how == "deep":   # 解析できても、検証の途中で止まる入れ子：そのファイルだけ断る
+        assert _result(res, "a.json")["rejected"]
+    else:
+        assert not (res / "a.json").exists()
+        if how == "unopenable":
+            assert out["busy"] == 1
+
+
+def test_a_locked_ledger_is_retried_not_rejected(tmp_path, monkeypatch):
+    """要修正1：台帳の一時的なロックは断りに確定しない。次の見回りで同じ原本を1行だけ受け付ける。"""
+    import sqlite3
+    from keiba.ledger import Ledger
+    from keiba.live import mam
+    paths, col, inbox, res = _inbox(tmp_path)
+    _put(inbox, "a.json", GOOD)
+    real = Ledger.add_prediction
+    calls = []
+
+    def locked_once(self, rk, tp, method, *a):
+        if method == "text_ai" and not calls:
+            calls.append(1)
+            raise sqlite3.OperationalError("database is locked")
+        return real(self, rk, tp, method, *a)
+    monkeypatch.setattr(Ledger, "add_prediction", locked_once)
+    out = mam.import_inbox(paths)
+    assert out["accepted"] == 0 and out["rejected"] == 0 and out["pending"] == 1
+    rec = _result(res, "a.json")
+    assert rec["pending"][0]["kind"] == "retry" and not rec["rejected"]
+    out = mam.import_inbox(paths)   # 次の見回り：ロックが外れた
+    assert out["accepted"] == 1
+    rec = _result(res, "a.json")
+    assert rec["accepted"] == 1 and "pending" not in rec and not rec["rejected"]
+    assert len(_rows_of(paths, "text_ai")) == 1
+    assert mam.import_inbox(paths) == {"files": 0}
+
+
+def _rows_of(paths, method):
+    from keiba.ledger import Ledger
+    led = Ledger(paths.ledger_path, read_only=True)
+    rows = [p for p in led.predictions() if p["method"] == method]
+    led.close()
+    return rows
+
+
+class _Stop(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("after", ["result", "index"])
+def test_a_stop_after_writing_the_receipt_still_triggers_integration(tmp_path, monkeypatch, after):
+    """要修正2：受付結果・控えを書いた直後に止まっても、次の見回りで予想・統合を動かす印を立てる（印は保存してから消す）。"""
+    from keiba import cli
+    from keiba.live import mam
+    paths, col, inbox, res = _inbox(tmp_path)
+    col.state["live_pending"] = False
+    col._write_state()
+    _put(inbox, "a.json", GOOD)
+    real = mam._write_atomic
+
+    def stop_after(path, text):
+        real(path, text)
+        if (path.parent.name == "inbox_results") if after == "result" else (path.name == mam.INDEX_NAME):
+            raise _Stop
+    monkeypatch.setattr(mam, "_write_atomic", stop_after)
+    with pytest.raises(_Stop):
+        cli._take_inbox(paths, col, {})
+    monkeypatch.setattr(mam, "_write_atomic", real)
+    assert not json.loads((tmp_path / "live" / "state.json").read_text()).get("live_pending")   # 印の保存の前に止まった
+    col2 = Collector(tmp_path / "live", client=None, now=col.now)
+    cli._take_inbox(paths, col2, {})
+    assert json.loads((tmp_path / "live" / "state.json").read_text())["live_pending"] is True
+    assert not mam.live_needed(paths)   # 見回りの状態に保存した後で、控えの印を消した
+    col2.state["live_pending"] = False
+    cli._take_inbox(paths, col2, {})
+    assert not col2.state["live_pending"]   # 消した後は、もう一度は立てない
+
+
+def test_a_b_a_replacement_ends_with_the_receipt_of_a(tmp_path, monkeypatch):
+    """要修正3：A を受け付け → B に差し替え（断る）の控えを書けずに止まる → A に戻すと、結果も A の「受け付け済み」に戻る。"""
+    from keiba.live import mam
+    paths, col, inbox, res = _inbox(tmp_path)
+    _put(inbox, "a.json", GOOD)
+    assert mam.import_inbox(paths)["accepted"] == 1
+    sha_a = _result(res, "a.json")["sha256"]
+    _put(inbox, "a.json", dict(GOOD, comment="別の原本"))
+    real = mam._write_atomic
+
+    def no_index(path, text):
+        if path.name == mam.INDEX_NAME:
+            raise OSError("控えを書けない")
+        real(path, text)
+    monkeypatch.setattr(mam, "_write_atomic", no_index)
+    out = mam.import_inbox(paths)
+    assert out["rejected"] == 1 and out["errors"]
+    monkeypatch.setattr(mam, "_write_atomic", real)
+    _put(inbox, "a.json", GOOD)
+    out = mam.import_inbox(paths)
+    assert out["already_accepted"] == 1
+    rec = _result(res, "a.json")
+    assert rec["sha256"] == sha_a and rec["already_accepted"] == 1 and not rec["rejected"]
+    assert json.loads((tmp_path / "mam" / mam.INDEX_NAME).read_text())["a.json"]["sha256"] == sha_a
+    assert len(_rows_of(paths, "text_ai")) == 1
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_concurrent_manual_import_accepts_only_one(tmp_path, monkeypatch, same):
+    """要修正4：見回りが「受け付け済みが無い」と見た直後に、手の取り込みが先に受け付けても、見回りは受け付けたと返さない。
+    同じ原本なら「受け付け済み」、正規化すると同じでも別の原本なら差し替えとして断る。台帳は1行。"""
+    from keiba.ledger import canonical, sha
+    from keiba.live import mam
+    paths, col, inbox, res = _inbox(tmp_path)
+    other = GOOD if same else dict(GOOD, trios=[{"combo": t["combo"], "p": 2 * t["p"]} for t in GOOD["trios"]])
+    _put(inbox, "a.json", GOOD)
+    manual = tmp_path / "manual.json"
+    manual.write_text(json.dumps(other))
+    real = mam._payload
+    got, busy = [], []
+
+    def interleave(p, pred, *a):
+        if not busy:   # 見回り側の1回目だけ（手の取り込みの中の _payload では割り込まない）
+            busy.append(1)
+            got.append(mam.import_predictions(paths, manual))
+        return real(p, pred, *a)
+    monkeypatch.setattr(mam, "_payload", interleave)
+    out = mam.import_inbox(paths)
+    assert got[0]["accepted"] == 1 and out["accepted"] == 0, (got, out)
+    assert (out["already_accepted"], out["rejected"]) == ((1, 0) if same else (0, 1))
+    rows = _rows_of(paths, "text_ai")
+    assert len(rows) == 1
+    from keiba.ledger import Ledger
+    led = Ledger(paths.ledger_path, read_only=True)
+    (h,), = led.conn.execute("SELECT input_hash FROM predictions WHERE method='text_ai'")
+    led.close()
+    assert h == sha(canonical(other))[:16]
+
+
+@pytest.mark.parametrize("trio", [{"combo": "1-2-3", "p": None}, {"combo": "1-2-3"}])
+def test_trio_without_a_number_p_is_rejected_and_the_slot_stays_open(tmp_path, trio):
+    """要修正5：trios の p が null・書かない組は断る（順位だけの予想として先に受け付けない）。後の正しい予想を初めて受け付ける。"""
+    from keiba.live import mam
+    paths, col, inbox, res = _inbox(tmp_path)
+    _put(inbox, "a.json", dict(BASE, ranking=[3, 1, 2], trios=[trio]))
+    out = mam.import_inbox(paths)
+    assert out["accepted"] == 0 and out["rejected"] == 1
+    assert "p は0以上" in _result(res, "a.json")["rejected"][0]["reason"]
+    _put(inbox, "a.json", dict(BASE, ranking=[3, 1, 2], trios=[{"combo": "1-2-3", "p": 0.6}]))
+    assert mam.import_inbox(paths)["accepted"] == 1
+
+
+def test_p_message_names_the_upper_limit(tmp_path):
+    """💚20261202-1 提案：上限を超えた p の理由に、仕様の上限（100万）を出す。"""
+    from keiba.live import mam
+    paths, col, inbox, res = _inbox(tmp_path)
+    _put(inbox, "a.json", dict(BASE, trios=[{"combo": "1-2-3", "p": 1_000_000.01}]))
+    mam.import_inbox(paths)
+    assert "1,000,000以下" in _result(res, "a.json")["rejected"][0]["reason"]
+
+
+def test_waiting_for_material_is_held_and_rechecked(tmp_path, monkeypatch):
+    """💚20261202-1 重大2：材料待ちの予想は断らずに保留し、材料を取り直した後の見回りで同じ原本を受け付ける。
+    同じファイルの、決着した予想（断った）は読み直さない。"""
+    from keiba.live import mam, wallet
+    paths, col, inbox, res = _inbox(tmp_path)
+    ready = {"ok": False}
+    real = wallet.input_ready
+    monkeypatch.setattr(wallet, "input_ready", lambda *a: ready["ok"] and real(*a))
+    _put(inbox, "a.json", [GOOD, dict(BASE, schema="other", ranking=[1])])
+    out = mam.import_inbox(paths)
+    assert out["accepted"] == 0 and out["rejected"] == 1 and out["pending"] == 1
+    rec = _result(res, "a.json")
+    assert rec["pending"][0]["kind"] == "held" and "材料" in rec["pending"][0]["reason"]
+    assert mam.import_inbox(paths)["pending"] == 1   # まだ材料が無い：保留のまま
+    ready["ok"] = True
+    out = mam.import_inbox(paths)
+    assert out["accepted"] == 1 and out["rejected"] == 0   # 断った方は読み直さない（数えない）
+    rec = _result(res, "a.json")
+    assert rec["accepted"] == 1 and len(rec["rejected"]) == 1 and "pending" not in rec
+    assert mam.import_inbox(paths) == {"files": 0}
+
+
+def test_waiting_for_material_past_the_limit_is_rejected(tmp_path, monkeypatch):
+    """💚20261202-1 重大2：材料がそろわないまま締切＋10分を過ぎたら、理由をつけて断る（保留を続けない）。"""
+    from keiba.live import mam, wallet
+    paths, col, inbox, res = _inbox(tmp_path)
+    monkeypatch.setattr(wallet, "input_ready", lambda *a: False)
+    _put(inbox, "a.json", GOOD)
+    assert mam.import_inbox(paths)["pending"] == 1
+    monkeypatch.setattr(wallet, "prediction_clock", lambda: datetime(2025, 8, 30, 14, 51, tzinfo=JST))
+    out = mam.import_inbox(paths)
+    assert out["rejected"] == 1 and "pending" not in out
+    assert "材料がそろわないまま" in _result(res, "a.json")["rejected"][0]["reason"]
+    assert mam.import_inbox(paths) == {"files": 0}
+
+
+def test_manual_import_still_rejects_waiting_for_material(tmp_path, monkeypatch):
+    """手の取り込み（keiba mam import <file>）にはやり直しの仕組みが無いので、材料待ちは今までどおり断る。"""
+    from keiba.live import mam, wallet
+    paths, col, inbox, res = _inbox(tmp_path)
+    monkeypatch.setattr(wallet, "input_ready", lambda *a: False)
+    f = _put(inbox, "a.json", GOOD)
+    out = mam.import_predictions(paths, f)
+    assert out["accepted"] == 0 and "材料" in out["rejected"][0]["reason"] and "pending" not in out
+
+
+def test_deadline_mark_matches_the_integration_wait(tmp_path):
+    """💚20261202-1 要修正4：締切ちょうど（14:40:00）の回は予想を動かし（統合はまだまむを待つ）、締切を過ぎた回にもう一度動かす
+    （まむ無しの統合を作る）。ちょうどの回で印を使い切らない。"""
+    paths, col = _setup(tmp_path)
+    col.state["deadline_marked"] = [f"{RK}|24h", f"{RK}|24h|past"]   # 前の日の 24h の締切は、もう印を使った
+    seen = []
+    for at in ((14, 39, 59), (14, 40, 0), (14, 40, 1), (14, 45, 0)):
+        col.state["live_pending"] = False
+        col.now = lambda at=at: datetime(2025, 8, 30, *at, tzinfo=JST)
+        col.mark_deadlines()
+        seen.append(bool(col.state.get("live_pending")))
+    assert seen == [False, True, True, False]

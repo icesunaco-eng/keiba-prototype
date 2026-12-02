@@ -12,7 +12,9 @@
   keiba live wallets      仮想の財布（方式×配分）の成績
   keiba review [--month YYYY-MM]  月次の振り返り（data/review/<月>.html・.json）
   keiba mam export        まむ（文章AI方式）への入力の束を data/mam/outbox/ に書く
-  keiba mam import [file] まむの予想を検証して台帳に入れる（締切後は受け付けない）。file を省くと data/mam/inbox/ の新しい中身を読む
+  keiba mam import [file] まむの予想を検証して台帳に入れる。file を省くと data/mam/inbox/ の新しい中身を読む
+                          時刻は3つ：予想の作成（generated_at）は締切まで／取り込みは締切＋10分まで（取り込んだ時刻）／
+                          統合（市場＋学習＋まむ）に入るのは締切までに inbox に置いた予想だけ（ファイルの更新時刻）
   keiba app [--port 8765] [--open] [--notify] [--lan]  確認アプリ（予想を見る・購入を記録する。ふだんはこのMacの中だけ）
   keiba all        上を順に全部
 """
@@ -208,26 +210,36 @@ def _republish(paths, col, out: dict):
 
 def _take_inbox(paths, col, out: dict):
     """まむの返し先（data/mam/inbox/）の新しい中身を取り込む。失敗しても収集は止めない（次の回に同じ中身を読み直す）。
-    受け付けた・受け付け済みに戻した予想があれば、予想・統合を動かす印を立てる（新しいページが無い回でも、統合が動く。
-    前の回が受付の後で止まった・結果を書けなかったときも、読み直しで「受け付け済み」になり、この印でやり直す）。"""
+    受け付けた・受け付け済みに戻した予想があれば、予想・統合を動かす印を立てる（新しいページが無い回でも、統合が動く）。
+    取り込みは印のファイル（data/mam/inbox_live_needed.json）も残す。見回りの状態に印を保存してからそのファイルを消すので、
+    受付の後・印の保存の前に止まっても、次の回でこの印を拾ってやり直す（みに💚20261202-1 要修正3・-8 要修正2）。"""
+    from .live import mam
     try:
-        from .live.mam import import_inbox
-        got = import_inbox(paths)
+        flags: dict = {}
+        got = mam.import_inbox(paths, flags)
+        err = "; ".join(got.get("errors") or [])[:300] or None
     except Exception as exc:
-        err = repr(exc)[:300]
+        got, err, flags = {}, repr(exc)[:300], {}
+    if err:
         out["mam_inbox_error"] = err
         if col.state.get("mam_inbox_told") != err:   # 同じ失敗は直るまで1回だけ知らせる（5分ごとに知らせない）
             col.state["mam_inbox_told"] = err
             col._write_state()
             _notify("まむの予想の取り込みに失敗", err[:120])
-        return
-    if got.get("files") or got.get("busy"):
-        out["mam_inbox"] = got
-    told = col.state.pop("mam_inbox_told", None) is not None
-    if got.get("accepted") or got.get("already_accepted"):
+    shown = {k: v for k, v in got.items() if k != "errors"}
+    if shown.get("files") or shown.get("busy"):
+        out["mam_inbox"] = shown
+    told = not err and col.state.pop("mam_inbox_told", None) is not None
+    need = flags.get("live_needed") or mam.live_needed(paths)
+    if need:
         col._live_needed()
-    if told or got.get("accepted") or got.get("already_accepted"):
+    if told or need:
         col._write_state()
+    if need:
+        try:
+            mam.clear_live_needed(paths)
+        except OSError:
+            pass   # 消せなければ、次の回にもう一度動かすだけ
 
 
 def cmd_collect(paths, args):

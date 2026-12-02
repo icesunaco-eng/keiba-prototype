@@ -560,6 +560,11 @@ def run_live(paths, log=print, now: datetime | None = None) -> dict:
     done |= {(rk, tp, m) for rk, m, tp in sel.shown}   # 正式な版を保存ずみの時点は、版が変わっても作らない
     mam_preds = {(p["race_key"], p["time_point"]): p for p in led.predictions()
                  if p["method"] == "text_ai" and sel.is_shown(p["race_key"], p["time_point"], "text_ai", p["version"])}
+    # 届いた時刻が無い前の版の行は、台帳に記録した時刻で見る
+    recorded = {(rk, tp, v): at for rk, tp, v, at in led.conn.execute(
+        "SELECT race_key,time_point,version,created_at FROM predictions WHERE method='text_ai'")}
+    for (rk, tp), p in mam_preds.items():
+        p.setdefault("received_at", recorded.get((rk, tp, p["version"])))
     n_pred = n_set = 0
     failed: list[str] = []
     from .collector import race_started
@@ -765,6 +770,17 @@ def _mam_use(mp: dict, roster: list) -> tuple[bool, bool, str | None]:
     return True, True, None
 
 
+def _mam_late(mp: dict, dl: datetime) -> bool:
+    """まむの予想が締切より後に届いたか。届いた時刻が読めないものは、締切後として扱う（統合に入れない側に倒す）。"""
+    try:
+        got = datetime.fromisoformat(str(mp.get("received_at")))
+    except ValueError:
+        return True
+    if got.tzinfo is None:
+        return True
+    return got > dl
+
+
 def _integrated(led, rk, tp, inp, g, models, version, done, mam_preds, state, now: datetime) -> int:
     """統合の3版を記録する。入力が欠けたら黙って外さず、理由を残して未配分にする。"""
     from datetime import timezone
@@ -802,6 +818,9 @@ def _integrated(led, rk, tp, inp, g, models, version, done, mam_preds, state, no
                 if now <= dl:
                     continue  # 締切まではまむの予想を待つ
                 reasons.append("まむ：締切までに予想が無い")
+            elif _mam_late(mp, dl):
+                # 締切より後に置かれた予想は、受け付けても統合には入れない（統合がまむを待つのは締切まで。みに💚20261202-1・-8 重大1）
+                reasons.append(f"まむ：締切（{dl:%H:%M}）より後に届いた予想は統合に使わない（届いた {mp.get('received_at')}）")
             else:
                 use, ok, why = _mam_use(mp, roster)
                 if use:

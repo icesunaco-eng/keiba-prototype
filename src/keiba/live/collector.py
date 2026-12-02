@@ -566,6 +566,9 @@ class Collector:
             post = race_post(rk, r)
             if post and now < post:
                 due += [f"{rk}|{tp}" for tp, m in DEADLINE_MIN.items() if now >= post - timedelta(minutes=m)]
+                # 締切を過ぎた回にも、もう一度動かす。統合は締切ちょうどまでまむの予想を待つ（now <= 締切）ので、締切ちょうどの回で
+                # 印を使い切ると、まむ無しの統合が作られない（みに💚20261202-1 要修正4）
+                due += [f"{rk}|{tp}|past" for tp, m in DEADLINE_MIN.items() if now > post - timedelta(minutes=m)]
         if set(due) - set(self.state.get("deadline_marked", [])):
             self._live_needed()
         self.state["deadline_marked"] = sorted(due)
