@@ -26,13 +26,14 @@ import os
 import sqlite3
 import sys
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from itertools import combinations
 from pathlib import Path
 
 from ..allocate import allocate
 from ..ledger import Ledger, canonical, code_hash, sha
-from .collector import deadline, field_size_observation
+from .. import official
+from .collector import DEADLINE_MIN, deadline, field_size_observation
 from . import wallet
 from .wallet import ALLOC_METHODS, _snapshots, live_tables
 
@@ -406,7 +407,18 @@ def _list(pred: dict, key: str) -> list:
     return pred[key]
 
 
-def _validate(pred, state: dict, inputs: dict, held_before: bool = False) -> tuple[dict, list]:
+def _check_acceptance_time(limit: datetime, pending_kind: str | None):
+    if wallet.prediction_clock() <= limit:
+        return
+    expiry = f"受付の期限（締切＋{official.GRACE_MINUTES}分）を過ぎた"
+    if pending_kind == "held":
+        raise Rejected(f"その時点の材料がそろわないまま、{expiry}")
+    if pending_kind == "retry":
+        raise Rejected(f"台帳のやり直しを待つ間に、{expiry}")
+    raise Rejected(f"{expiry}時刻に取り込んだ")
+
+
+def _validate(pred, state: dict, inputs: dict, pending_kind: str | None = None) -> tuple[dict, list]:
     if not isinstance(pred, dict):
         raise Rejected("予想が JSON のオブジェクトでない")
     if pred.get("schema") == SCHEMA_IN:
@@ -417,10 +429,9 @@ def _validate(pred, state: dict, inputs: dict, held_before: bool = False) -> tup
     if extra:
         raise Rejected(f"決めた形にない項目がある：{', '.join(extra)}（使える項目は mam-format.md の2章）")
     rk, tp = pred.get("race_key"), pred.get("time_point")
-    if not isinstance(rk, str) or not isinstance(tp, str) or rk not in state["races"] or (rk, tp) not in inputs:
+    if not isinstance(rk, str) or not isinstance(tp, str) or rk not in state["races"] or tp not in DEADLINE_MIN:
         raise Rejected(f"知らないレースか時点：{rk!r} {tp!r}")
     r = state["races"][rk]
-    dl = deadline(r["race_date"], r["post_time"], tp)
     if not isinstance(pred.get("generated_at"), str):
         raise Rejected("generated_at（タイムゾーン付きの文字列）が無い")
     try:
@@ -429,24 +440,27 @@ def _validate(pred, state: dict, inputs: dict, held_before: bool = False) -> tup
         raise Rejected(f"generated_at が読めない：{pred['generated_at']!r}")
     if gen.tzinfo is None:
         raise Rejected("generated_at にタイムゾーンが無い")
-    from .. import official
-    if wallet.prediction_clock() > official.save_limit(rk, tp, r["post_time"]):
-        if held_before:   # 前の見回りで材料待ちにした予想：材料がそろわないまま期限が来た
-            raise Rejected(f"その時点の材料がそろわないまま、受付の期限（締切＋{official.GRACE_MINUTES}分）を過ぎた")
-        raise Rejected(f"受付の期限（締切＋{official.GRACE_MINUTES}分）を過ぎて届いた")
+    limit = official.save_limit(rk, tp, r.get("post_time"))
+    if limit is None:
+        raise Held("発走時刻が分からず、その時点の材料を確かめられない")
+    _check_acceptance_time(limit, pending_kind)
+    dl = deadline(r["race_date"], r["post_time"], tp)
     if gen > dl:
         raise Rejected(f"締切後の予想（締切 {dl:%H:%M}・作成 {gen.astimezone(dl.tzinfo):%H:%M}）")
-    if inputs[(rk, tp)].get("roster_changed"):
+    inp = inputs.get((rk, tp))
+    if inp and inp.get("roster_changed"):
         raise Held("締切までに一覧の頭数が変わり、そろった名簿を取り直していない")
-    if not wallet.input_ready(rk, tp, inputs[(rk, tp)], r, wallet.prediction_clock()):
-        raise Held("その時点の材料（出馬表・オッズ）を取る前に届いた")
+    if inp and inp.get("roster_issue"):
+        raise Held(f"その時点の名簿がそろっていない：{inp['roster_issue']}")
+    if not inp or not inp["captured"]:
+        raise Held("その時点の材料（出馬表・オッズ）がそろっていない")
     for k in ("author", "comment"):
         if pred.get(k) is not None and not isinstance(pred[k], str):
             raise Rejected(f"{k} は文字列にする")
     conf = pred.get("confidence", "Z")
     if conf not in CONFIDENCE:
         raise Rejected(f"confidence は A/B/C/D/Z のどれか：{conf!r}")
-    nums = {int(c["horse_number"]) for c in inputs[(rk, tp)]["card"]}
+    nums = {int(c["horse_number"]) for c in inp["card"]}
     ranking = [_horse(x, "ranking の馬番") for x in _list(pred, "ranking")]
     if len(set(ranking)) != len(ranking) or not set(ranking) <= nums:
         raise Rejected("ranking の馬番が出走馬と合わない・重複")
@@ -475,7 +489,7 @@ def _validate(pred, state: dict, inputs: dict, held_before: bool = False) -> tup
         raise Rejected("trios の p の合計が0")
     if not ranking and not trios:
         raise Rejected("ranking か trios のどちらかが要る")
-    return {"race": r, "nums": nums, "ranking": ranking, "trios": trios, "gen": gen}, sorted(nums)
+    return {"race": r, "nums": nums, "ranking": ranking, "trios": trios, "gen": gen, "save_limit": limit}, sorted(nums)
 
 
 def _payload(paths, pred: dict, v: dict, nums: list, inputs: dict, received: str) -> dict:
@@ -508,7 +522,7 @@ def _payload(paths, pred: dict, v: dict, nums: list, inputs: dict, received: str
                                       "total": x.total})(allocate(probs, odds, a, calibrated=calibrated)) for a in ALLOC_METHODS},
         "odds_gate": gate, "notes": [pred.get("comment") or ""][:1], "generated_at": pred["generated_at"],
         "period": "live", "submitted_by": pred.get("author") or "mam",
-        # 届いた時刻（inbox はファイルを置いた時刻＝更新時刻。ただし取り込んだ時刻より後にはしない。手の取り込みは取り込んだ時刻）。
+        # 届いた時刻。inbox と手の取り込みのどちらも、その原本の更新時刻を取り込む時刻で切る。
         # 統合に入れるのは、これが締切までの予想だけ（みに💚20261202-1・-8 重大1）
         "received_at": received,
     }
@@ -543,7 +557,7 @@ def _import_data(paths, data, ctx, received: datetime | None = None, redo: dict 
     hold=False（手の取り込み）：材料待ちは今までどおり断る。"""
     state, inputs = ctx
     preds = data if isinstance(data, list) else [data]
-    when = (received or wallet.prediction_clock()).isoformat(timespec="seconds")
+    when = (received or wallet.prediction_clock()).isoformat()
     led = Ledger(paths.ledger_path)
     ok, already, rejected, pending = 0, 0, [], []
     try:
@@ -560,14 +574,17 @@ def _import_data(paths, data, ctx, received: datetime | None = None, redo: dict 
                     already += 1
                     continue
                 # 差し替えも、形や締切の違いがあればその理由で断る
-                v, nums = _validate(pred, state, inputs, held_before=bool(redo) and redo.get(i) == "held")
+                pending_kind = redo.get(i) if redo is not None else None
+                v, nums = _validate(pred, state, inputs, pending_kind)
                 if prev is not None:
                     raise Rejected(REPLACED)
                 payload = _payload(paths, pred, v, nums, inputs, when)
+                code = code_hash()
                 led.conn.execute("BEGIN IMMEDIATE")   # ここから台帳への追加まで、ほかの書き手を待たせる
                 prev = _accepted_hash(led, rk, tp)
                 if prev is None:
-                    led.add_prediction(rk, tp, "text_ai", MAM_VERSION, payload, mine, "mam", code_hash())
+                    _check_acceptance_time(v["save_limit"], pending_kind)
+                    led.add_prediction(rk, tp, "text_ai", MAM_VERSION, payload, mine, "mam", code)
                     led.commit()
                     ok += 1
                 else:   # 確かめた後に、ほかの取り込みが先に受け付けた
@@ -576,6 +593,7 @@ def _import_data(paths, data, ctx, received: datetime | None = None, redo: dict 
                         raise Rejected(REPLACED)
                     already += 1
             except Rejected as exc:
+                _rollback(led)
                 rejected.append({**ident, "reason": str(exc)})
             except Held as exc:
                 if not hold:
@@ -605,23 +623,30 @@ def import_predictions(paths, file: Path, _ctx=None) -> dict:
     """ファイルを1つ取り込む（手で使う。見回りは import_inbox）。受付の期限は今の時計で見る（締切＋10分。official と同じ）。
     統合に入れるかは、ファイルの更新時刻（届いた時刻）が締切までかで見る（inbox と同じ）。
     材料待ちは断る（手の取り込みはやり直しの仕組みが無い）。台帳の一時的な失敗は pending に出る（もう一度実行する）。"""
-    f = Path(file)
-    data = json.loads(f.read_bytes().decode("utf-8"))
+    got = _read_stable(Path(file))
+    if got is None:
+        return {"accepted": 0, "already_accepted": 0, "rejected": [],
+                "pending": [{"kind": "retry", "reason": "書き込み中のため、書き終わってから取り込む"}]}
+    raw, mtime = got
+    data = json.loads(raw.decode("utf-8"))
     # 届いた時刻は inbox と同じ決まり：ファイルを置いた時刻（更新時刻）。ただし取り込んだ時刻より後にはしない
-    received = min(datetime.fromtimestamp(f.stat().st_mtime).astimezone(), wallet.prediction_clock())
+    received = min(mtime, wallet.prediction_clock())
     return _import_data(paths, data, _ctx or _load(paths.data_dir / "live"), received, hold=False)
 
 
 def _read_stable(f: Path) -> tuple[bytes, datetime] | None:
     """1回開いて読んだバイト列と、その同じ版の更新時刻。読む間に書き換わった（大きさ・更新時刻が変わった）なら None
     （書きかけ。次の見回りで読み直す。原本と時刻を同じ版から取る。みに💚20261121-4）。"""
-    with open(f, "rb") as fh:
+    with f.open("rb") as fh:
         before = os.fstat(fh.fileno())
         raw = fh.read()
         after = os.fstat(fh.fileno())
     if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or len(raw) != after.st_size:
         return None
-    return raw, datetime.fromtimestamp(after.st_mtime).astimezone()
+    seconds, nanoseconds = divmod(after.st_mtime_ns, 1_000_000_000)
+    # 締切の1ナノ秒後も、締切より後として扱う。
+    stamp = datetime.fromtimestamp(seconds, timezone.utc) + timedelta(microseconds=(nanoseconds + 999) // 1000)
+    return raw, stamp.astimezone()
 
 
 def _write_atomic(path: Path, text: str):
@@ -634,7 +659,7 @@ def _result(results: Path, name: str) -> dict | None:
     """前に書いた受付結果（読めない・形が違えば None）。"""
     try:
         rec = json.loads((results / name).read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError):
+    except (OSError, ValueError, RecursionError):
         return None
     return rec if isinstance(rec, dict) and isinstance(rec.get("sha256"), str) and isinstance(rec.get("read_at"), str) else None
 
@@ -657,6 +682,19 @@ def clear_live_needed(paths):
     (paths.data_dir / "mam" / LIVE_NAME).unlink(missing_ok=True)
 
 
+def _received(prev: dict | None, mtime: datetime, clock: datetime) -> datetime:
+    """保留中の同じ原本は、最初の受付結果に残った到着時刻で扱う。"""
+    if prev is not None:
+        try:
+            first = datetime.fromisoformat(prev.get("received_at"))
+        except (TypeError, ValueError):
+            pass
+        else:
+            if first.tzinfo is not None:
+                return first
+    return min(mtime, clock)
+
+
 def import_inbox(paths, flags: dict | None = None) -> dict:
     """data/mam/inbox/*.json のうち、まだ読んでいない中身（SHA-256）だけ取り込む。
     - 1回だけ読んだバイト列で、ハッシュ・解析・取り込みをする（読む間に書き換わったら、この回は読まない）
@@ -676,7 +714,7 @@ def import_inbox(paths, flags: dict | None = None) -> dict:
         index = json.loads(index_path.read_text(encoding="utf-8")) if index_path.exists() else {}
         if not isinstance(index, dict):
             raise ValueError
-    except (ValueError, UnicodeDecodeError):
+    except (OSError, ValueError, RecursionError):
         index = {}  # 作り直す。前に読んだ中身は結果のファイルから、受け付けた予想は台帳の指紋から戻る
     todo, busy, changed, live = [], 0, False, False
     for f in sorted(inbox.glob("*.json")):
@@ -699,6 +737,9 @@ def import_inbox(paths, flags: dict | None = None) -> dict:
         rec = _result(results, f.name)
         ent = index.get(f.name) if isinstance(index.get(f.name), dict) else {}
         if rec is not None and rec["sha256"] == digest:
+            if (rec.get("accepted") or rec.get("already_accepted")) and (
+                    ent.get("sha256") != digest or ent.get("read_at") != rec["read_at"]):
+                live = True
             if not rec.get("pending"):
                 if ent.get("sha256") != digest or ent.get("pending"):
                     index[f.name] = {"sha256": digest, "read_at": rec["read_at"]}   # 結果は書けて控えを書けなかった
@@ -711,20 +752,25 @@ def import_inbox(paths, flags: dict | None = None) -> dict:
             continue   # 控えには済んだとあり、結果のファイルが無い・読めない：読み直さない（前の受付結果を今の状態で上書きしない）
         else:
             todo.append((f, raw, digest, mtime, None))
-    if live:
-        _mark_live(mam)   # 控えを書く前に（控えに「済んだ」と書いた後で止まっても、印は残っている）
-    if changed:
-        _write_atomic(index_path, json.dumps(index, ensure_ascii=False, indent=1))
+    errors = []
+    try:
+        if live:
+            _mark_live(mam)
+        if changed:
+            _write_atomic(index_path, json.dumps(index, ensure_ascii=False, indent=1))
+    except OSError as exc:
+        errors.append(f"{INDEX_NAME}: {exc!r}"[:300])
+    if live and flags is not None:
+        flags["live_needed"] = True
     if not todo:
-        return {"files": 0, **({"busy": busy} if busy else {})}
+        return {"files": 0, **({"busy": busy} if busy else {}), **({"errors": errors} if errors else {})}
     results.mkdir(parents=True, exist_ok=True)
     ctx = _load(paths.data_dir / "live")
     clock = wallet.prediction_clock()
     summary = {"files": len(todo), "accepted": 0, "already_accepted": 0, "rejected": 0, "unreadable": 0,
                **({"busy": busy} if busy else {})}
-    errors = []
     for f, raw, digest, mtime, prev in todo:
-        received = min(mtime, clock)   # 置いた時刻（更新時刻）。取り込んだ時刻より後にはしない
+        received = _received(prev, mtime, clock)
         try:
             try:
                 data = json.loads(raw.decode("utf-8"))
@@ -750,10 +796,10 @@ def import_inbox(paths, flags: dict | None = None) -> dict:
             if new_ok or new_already:
                 live = True
             now = datetime.now().astimezone().isoformat(timespec="seconds")
-            rec = {"file": f.name, "sha256": digest, "received_at": received.isoformat(timespec="seconds"), "read_at": now, **out}
-            _write_atomic(results / f.name, json.dumps(rec, ensure_ascii=False, indent=1))
+            rec = {"file": f.name, "sha256": digest, "received_at": received.isoformat(), "read_at": now, **out}
             if live:
-                _mark_live(mam)   # 控えを書く前に
+                _mark_live(mam)   # 結果と控えのどちらよりも先に、台帳に追加した予想の印を残す
+            _write_atomic(results / f.name, json.dumps(rec, ensure_ascii=False, indent=1))
             index[f.name] = {"sha256": digest, "read_at": now, **({"pending": True} if out.get("pending") else {})}
             _write_atomic(index_path, json.dumps(index, ensure_ascii=False, indent=1))
         except Exception as exc:   # このファイルだけの失敗。ほかのファイルは続ける（次の見回りで、このファイルを読み直す）

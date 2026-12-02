@@ -1980,8 +1980,9 @@ def test_one_bad_inbox_file_does_not_stop_the_others(tmp_path, monkeypatch, how)
     assert out["accepted"] == 1 and _result(res, "z.json")["accepted"] == 1   # 正常なファイルは同じ回に受け付けた
     if how == "huge_int":
         assert out["unreadable"] == 1 and "JSON として読めない" in _result(res, "a.json")["unreadable"]
-    elif how == "deep":   # 解析できても、検証の途中で止まる入れ子：そのファイルだけ断る
-        assert _result(res, "a.json")["rejected"]
+    elif how == "deep":
+        rec = _result(res, "a.json")
+        assert rec.get("unreadable") or rec["rejected"]  # パーサーか検証で止め、ほかのファイルは同じ回に読む
     else:
         assert not (res / "a.json").exists()
         if how == "unopenable":
@@ -2141,11 +2142,11 @@ def test_p_message_names_the_upper_limit(tmp_path):
 def test_waiting_for_material_is_held_and_rechecked(tmp_path, monkeypatch):
     """💚20261202-1 重大2：材料待ちの予想は断らずに保留し、材料を取り直した後の見回りで同じ原本を受け付ける。
     同じファイルの、決着した予想（断った）は読み直さない。"""
-    from keiba.live import mam, wallet
+    from keiba.live import mam
     paths, col, inbox, res = _inbox(tmp_path)
     ready = {"ok": False}
-    real = wallet.input_ready
-    monkeypatch.setattr(wallet, "input_ready", lambda *a: ready["ok"] and real(*a))
+    load = mam._load
+    monkeypatch.setattr(mam, "_load", lambda root: load(root) if ready["ok"] else (mam._state(root), {}))
     _put(inbox, "a.json", [GOOD, dict(BASE, schema="other", ranking=[1])])
     out = mam.import_inbox(paths)
     assert out["accepted"] == 0 and out["rejected"] == 1 and out["pending"] == 1
@@ -2164,7 +2165,7 @@ def test_waiting_for_material_past_the_limit_is_rejected(tmp_path, monkeypatch):
     """💚20261202-1 重大2：材料がそろわないまま締切＋10分を過ぎたら、理由をつけて断る（保留を続けない）。"""
     from keiba.live import mam, wallet
     paths, col, inbox, res = _inbox(tmp_path)
-    monkeypatch.setattr(wallet, "input_ready", lambda *a: False)
+    monkeypatch.setattr(mam, "_load", lambda root: (mam._state(root), {}))
     _put(inbox, "a.json", GOOD)
     assert mam.import_inbox(paths)["pending"] == 1
     monkeypatch.setattr(wallet, "prediction_clock", lambda: datetime(2025, 8, 30, 14, 51, tzinfo=JST))
@@ -2176,9 +2177,9 @@ def test_waiting_for_material_past_the_limit_is_rejected(tmp_path, monkeypatch):
 
 def test_manual_import_still_rejects_waiting_for_material(tmp_path, monkeypatch):
     """手の取り込み（keiba mam import <file>）にはやり直しの仕組みが無いので、材料待ちは今までどおり断る。"""
-    from keiba.live import mam, wallet
+    from keiba.live import mam
     paths, col, inbox, res = _inbox(tmp_path)
-    monkeypatch.setattr(wallet, "input_ready", lambda *a: False)
+    monkeypatch.setattr(mam, "_load", lambda root: (mam._state(root), {}))
     f = _put(inbox, "a.json", GOOD)
     out = mam.import_predictions(paths, f)
     assert out["accepted"] == 0 and "材料" in out["rejected"][0]["reason"] and "pending" not in out

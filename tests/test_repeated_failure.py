@@ -32,7 +32,7 @@ def play(tmp_path, monkeypatch):
                 self._save("2025-08-30|東京|11", "card", "15m", "/x", "c", f"<html>{minute}</html>")
             return {}
 
-        def run(p):
+        def run(p, **kwargs):
             runs.append(minute)
             if isinstance(outcome, Exception):
                 raise outcome

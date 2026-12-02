@@ -533,7 +533,7 @@ def _unsettled_archived(paths, root: Path, state: dict) -> tuple[dict, object]:
     return {rk: archived[rk] for rk in need}, sel
 
 
-def run_live(paths, log=print, now: datetime | None = None) -> dict:
+def run_live(paths, log=print, now: datetime | None = None, *, inbox_scan_started: datetime | None = None) -> dict:
     root = paths.data_dir / "live"
     state = json.loads((root / "state.json").read_text()) if (root / "state.json").exists() else {"races": {}}
     archived, sel0 = _unsettled_archived(paths, root, state)   # sel0：読んだなら正式の選び方（台帳はまだ変わっていないので使い回す）
@@ -569,6 +569,8 @@ def run_live(paths, log=print, now: datetime | None = None) -> dict:
     failed: list[str] = []
     from .collector import race_started
     clock = now or prediction_clock()
+    # inbox を締切前に見始めた回は、その後に届く締切内の予想も次の見回りで確認してから確定する。
+    mam_checked_at = min(clock, inbox_scan_started) if inbox_scan_started is not None else clock
     for (rk, tp), inp in sorted(inputs.items()):
         if tp == "result":
             continue
@@ -628,7 +630,7 @@ def run_live(paths, log=print, now: datetime | None = None) -> dict:
         # ---- あいす統合（別枠の参考予想）----
         if tp in INT_TIME_POINTS:
             try:
-                n_pred += _integrated(led, rk, tp, inp, g, models, version, done, mam_preds, state, clock)
+                n_pred += _integrated(led, rk, tp, inp, g, models, version, done, mam_preds, state, mam_checked_at)
             except Exception as exc:
                 _failed(failed, f"{rk}|{tp} の統合", exc)
     retry_now = bool(failed)   # 予想の失敗は締切＋10分までに毎回やり直す（精算だけの失敗は間隔をあけてよい）
@@ -781,7 +783,7 @@ def _mam_late(mp: dict, dl: datetime) -> bool:
     return got > dl
 
 
-def _integrated(led, rk, tp, inp, g, models, version, done, mam_preds, state, now: datetime) -> int:
+def _integrated(led, rk, tp, inp, g, models, version, done, mam_preds, state, mam_checked_at: datetime) -> int:
     """統合の3版を記録する。入力が欠けたら黙って外さず、理由を残して未配分にする。"""
     from datetime import timezone
     added = 0
@@ -815,7 +817,7 @@ def _integrated(led, rk, tp, inp, g, models, version, done, mam_preds, state, no
         if "mam" in w:
             mp = mam_preds.get((rk, tp))
             if mp is None:
-                if now <= dl:
+                if mam_checked_at <= dl:
                     continue  # 締切まではまむの予想を待つ
                 reasons.append("まむ：締切までに予想が無い")
             elif _mam_late(mp, dl):

@@ -133,7 +133,7 @@ def test_quiet_tick_republishes_an_interrupted_packet_before_the_deadline(tmp_pa
 def test_failed_prediction_still_places_the_packets_in_the_same_tick(tmp_path):
     paths = _paths(tmp_path)
 
-    def boom(_):
+    def boom(_, **kwargs):
         raise RuntimeError("予想の失敗")
     with patch("keiba.live.wallet.run_live", boom):
         out, told = _tick(paths, AT)

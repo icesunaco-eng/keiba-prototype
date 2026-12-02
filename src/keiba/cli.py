@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from contextlib import contextmanager
 
 import pandas as pd
 
@@ -112,6 +113,20 @@ def cmd_live(paths, args):
         print(w.attrs.get("note", ""))
 
 
+@contextmanager
+def _tick_lock(root):
+    """見回りと手動の inbox 一括取り込みで、受付結果と控えの書き込みを共有する。"""
+    import fcntl
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / "tick.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
 def cmd_mam(paths, args):
     from .live.mam import export_packets, import_inbox, import_predictions
     if args.action == "export":
@@ -119,9 +134,13 @@ def cmd_mam(paths, args):
         print(f"まむへの入力 {len(files)} 件 → {paths.data_dir / 'mam' / 'outbox'}")
     elif args.file:
         print(json.dumps(import_predictions(paths, args.file), ensure_ascii=False, indent=1))
-    else:   # ふだんは見回りが読む。手で読んだときは、統合は次の締切か新しいページの回に作る
-        print(json.dumps(import_inbox(paths), ensure_ascii=False))
-        print(f"結果 → {paths.data_dir / 'mam' / 'inbox_results'}")
+    else:
+        with _tick_lock(paths.data_dir / "live") as acquired:
+            if not acquired:
+                print(json.dumps({"skipped": "見回りか inbox の取り込みがまだ動いている"}, ensure_ascii=False))
+                return
+            print(json.dumps(import_inbox(paths), ensure_ascii=False))
+            print(f"結果 → {paths.data_dir / 'mam' / 'inbox_results'}")
 
 
 def cmd_review(paths, args):
@@ -244,27 +263,23 @@ def _take_inbox(paths, col, out: dict):
 
 def cmd_collect(paths, args):
     from .live.collector import Collector
+    from .live.wallet import prediction_clock, run_live
     root = paths.data_dir / "live"
     if args.action == "tick":
-        import fcntl
-        root.mkdir(parents=True, exist_ok=True)
-        # 見回りは1つずつ（重なると状態の書込みで落ち、取得ずみの記録も消える）。鍵はプロセスが終われば外れる
-        with open(root / "tick.lock", "a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                print(json.dumps({"skipped": "前の見回りがまだ動いている"}, ensure_ascii=False))
+        with _tick_lock(root) as acquired:
+            if not acquired:
+                print(json.dumps({"skipped": "見回りか inbox の取り込みがまだ動いている"}, ensure_ascii=False))
                 return
             col = Collector(root)
             out = col.tick(notify=_notify)
+            inbox_scan_started = prediction_clock()
             _take_inbox(paths, col, out)   # まむの予想は、予想・統合より先に取り込む（統合のまむ入りに間に合わせる）
             if col.live_pending():   # 新しいページ・取りやめ・前の回の失敗のどれかがある
-                from .live.wallet import run_live
                 from datetime import date as _date
                 # 前の回が最後まで終わっていない（途中で止まった・失敗した）か。今日の月を、始める印と同じ保存で月次の書く予定に足す
                 interrupted = col.live_started({_date.today().strftime("%Y-%m")})
                 try:
-                    out["live"] = run_live(paths)
+                    out["live"] = run_live(paths, inbox_scan_started=inbox_scan_started)
                     out["mam_packets"] = _place(paths, col, _due(paths, col, out), out)   # 締切前で置けていない時点だけ。締切を過ぎた時点は置かない
                     months: set = set()
                     if out["live"].get("settled") or interrupted:

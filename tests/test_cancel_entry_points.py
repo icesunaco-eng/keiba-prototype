@@ -78,7 +78,7 @@ def test_E_settlement_retried_after_failure(env, monkeypatch):
     paths, col = env
     col.state["races"][RK].update(list_cname="L", result_links=[["/x","R"]]); col._write_state()
     real = wallet.run_live
-    def boom(p): raise RuntimeError("database is locked")
+    def boom(p, **kwargs): raise RuntimeError("database is locked")
     monkeypatch.setattr(wallet,"run_live",boom)
     cli_tick(paths, monkeypatch, datetime(2025,8,30,16,15,tzinfo=JST), {"R":FULL}, news("お知らせ"))
     monkeypatch.setattr(wallet,"run_live",real)
@@ -141,7 +141,7 @@ def test_K_no_link_cancel_triggers_again_at_post(env, monkeypatch):
     col.state["races"][RK].update(list_cname="L"); col.state["live_pending"]=False; col._write_state()
     title=news("本日【8月30日（土曜）】の東京競馬は開催を中止します")
     real_run, before = wallet.run_live, datetime(2025,8,30,15,30,tzinfo=JST)
-    monkeypatch.setattr(wallet, "run_live", lambda p: real_run(p, now=before))   # 精算の時計も発走前にそろえる
+    monkeypatch.setattr(wallet, "run_live", lambda p, **kwargs: real_run(p, now=before, **kwargs))
     cli_tick(paths, monkeypatch, before, {}, title)
     assert not rows(paths)
     monkeypatch.undo(); orig=jra.parse_card
