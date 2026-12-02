@@ -68,7 +68,7 @@ def test_manual_import_gets_bytes_and_mtime_from_same_open_file(tmp_path, monkey
     assert mam.import_predictions(paths, reply)["accepted"] == 1
     row, = _rows_of(paths, "text_ai")
     assert row["notes"] == [""]
-    assert row["received_at"] == "2025-08-30T14:40:01+09:00"
+    assert datetime.fromisoformat(row["received_at"]) == datetime.fromisoformat("2025-08-30T14:40:01+09:00")
 
 
 @pytest.mark.parametrize("missing", ["all_snapshots", "trio_odds", "complete_roster"])

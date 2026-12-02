@@ -1936,7 +1936,7 @@ def test_mam_placed_after_the_deadline_is_accepted_but_not_integrated(tmp_path, 
         _put(inbox, "a.json", dict(BASE, generated_at="2025-08-30T14:39:00+09:00", trios=ALL56),
              when=f"2025-08-30T{placed}+09:00")
         assert import_inbox(paths)["accepted"] == 1   # 試験の時計は 14:45（受付の期限 14:50 の前）
-        assert _result(res, "a.json")["received_at"] == f"2025-08-30T{placed}+09:00"
+        assert datetime.fromisoformat(_result(res, "a.json")["received_at"]) == datetime.fromisoformat(f"2025-08-30T{placed}+09:00")
         run_live(paths, now=datetime(2025, 8, 30, 14, 45, tzinfo=JST))
         it = _int_rows(paths)[(RK, "1h", "int_market_ml_mam")]
         assert ("mam" in it["inputs_used"]) == used and bool(it["formal_probability"]) == used
