@@ -268,7 +268,7 @@ def cmd_collect(paths, args):
     if args.action == "tick":
         with _tick_lock(root) as acquired:
             if not acquired:
-                print(json.dumps({"skipped": "見回りか inbox の取り込みがまだ動いている"}, ensure_ascii=False))
+                print(json.dumps({"skipped": "前の見回りがまだ動いている"}, ensure_ascii=False))
                 return
             col = Collector(root)
             out = col.tick(notify=_notify)

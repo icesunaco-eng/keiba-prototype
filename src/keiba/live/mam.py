@@ -737,15 +737,15 @@ def import_inbox(paths, flags: dict | None = None) -> dict:
         rec = _result(results, f.name)
         ent = index.get(f.name) if isinstance(index.get(f.name), dict) else {}
         if rec is not None and rec["sha256"] == digest:
-            if (rec.get("accepted") or rec.get("already_accepted")) and (
-                    ent.get("sha256") != digest or ent.get("read_at") != rec["read_at"]):
+            pending = bool(rec.get("pending"))
+            needs_index = (ent.get("sha256") != digest or ent.get("read_at") != rec["read_at"]
+                           or bool(ent.get("pending")) != pending)
+            if needs_index and (rec.get("accepted") or rec.get("already_accepted")):
                 live = True
-            if not rec.get("pending"):
-                if ent.get("sha256") != digest or ent.get("pending"):
+            if not pending:
+                if needs_index:
                     index[f.name] = {"sha256": digest, "read_at": rec["read_at"]}   # 結果は書けて控えを書けなかった
                     changed = True
-                    if rec.get("accepted") or rec.get("already_accepted"):
-                        live = True
                 continue
             todo.append((f, raw, digest, mtime, rec))   # 材料待ち・一時的な失敗のやり直し
         elif ent.get("sha256") == digest and not ent.get("pending") and rec is None:

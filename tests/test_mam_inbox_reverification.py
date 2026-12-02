@@ -198,6 +198,25 @@ def test_unreadable_index_does_not_stop_new_replies(tmp_path, monkeypatch):
     assert _result(results, "z.json")["accepted"] == 1
 
 
+def test_receipt_and_index_recovery_sets_the_integration_signal_once(tmp_path):
+    paths, _, inbox, results = _inbox(tmp_path)
+    _put(inbox, "a.json", GOOD)
+    assert mam.import_inbox(paths)["accepted"] == 1
+    mam.clear_live_needed(paths)
+    index_path = inbox.parent / mam.INDEX_NAME
+    index = json.loads(index_path.read_text())
+    index["a.json"]["read_at"] = "2025-08-30T14:30:00+09:00"
+    index_path.write_text(json.dumps(index))
+
+    assert mam.import_inbox(paths) == {"files": 0}
+    assert mam.live_needed(paths)
+    rec = _result(results, "a.json")
+    assert json.loads(index_path.read_text())["a.json"]["read_at"] == rec["read_at"]
+    mam.clear_live_needed(paths)
+    assert mam.import_inbox(paths) == {"files": 0}
+    assert not mam.live_needed(paths)
+
+
 def test_receipt_decode_failure_does_not_stop_new_replies(tmp_path, monkeypatch):
     paths, _, inbox, results = _inbox(tmp_path)
     _put(inbox, "a.json", dict(GOOD, schema="invalid"))
