@@ -14,7 +14,7 @@
   keiba mam export        まむ（文章AI方式）への入力の束を data/mam/outbox/ に書く
   keiba mam import [file] まむの予想を検証して台帳に入れる。file を省くと data/mam/inbox/ の新しい中身を読む
                           時刻は3つ：予想の作成（generated_at）は締切まで／取り込みは締切＋10分まで（取り込んだ時刻）／
-                          統合（市場＋学習＋まむ）に入るのは締切までに inbox に置いた予想だけ（ファイルの更新時刻）
+                          統合（市場＋学習＋まむ）に入るのは締切までに inbox に置いた予想だけ（置いた時刻＝ファイルの更新・改名の遅い方）
   keiba app [--port 8765] [--open] [--notify] [--lan]  確認アプリ（予想を見る・購入を記録する。ふだんはこのMacの中だけ）
   keiba all        上を順に全部
 """

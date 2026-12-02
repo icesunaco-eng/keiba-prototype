@@ -634,6 +634,13 @@ def import_predictions(paths, file: Path, _ctx=None) -> dict:
     return _import_data(paths, data, _ctx or _load(paths.data_dir / "live"), received, hold=False)
 
 
+def _placed_ns(st) -> int:
+    """置いた時刻：更新時刻と変更の記録の時刻（ctime）の遅い方。ctime は改名・置き直し・時刻の書き換えで必ず今になり、
+    あとから古くできない。締切前に書いたファイルを締切の後に inbox へ改名しても、締切後に置いたものとして扱う
+    （みに💚20261202-13 の残り1。2026-12-02 たかむね決定「変更の記録も見る」）。"""
+    return max(st.st_mtime_ns, st.st_ctime_ns)
+
+
 def _read_stable(f: Path) -> tuple[bytes, datetime] | None:
     """1回開いて読んだバイト列と、その同じ版の更新時刻。読む間に書き換わった（大きさ・更新時刻が変わった）なら None
     （書きかけ。次の見回りで読み直す。原本と時刻を同じ版から取る。みに💚20261121-4）。"""
@@ -643,7 +650,7 @@ def _read_stable(f: Path) -> tuple[bytes, datetime] | None:
         after = os.fstat(fh.fileno())
     if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or len(raw) != after.st_size:
         return None
-    seconds, nanoseconds = divmod(after.st_mtime_ns, 1_000_000_000)
+    seconds, nanoseconds = divmod(_placed_ns(after), 1_000_000_000)
     # 締切の1ナノ秒後も、締切より後として扱う。
     stamp = datetime.fromtimestamp(seconds, timezone.utc) + timedelta(microseconds=(nanoseconds + 999) // 1000)
     return raw, stamp.astimezone()
@@ -693,6 +700,31 @@ def _received(prev: dict | None, mtime: datetime, clock: datetime) -> datetime:
             if first.tzinfo is not None:
                 return first
     return min(mtime, clock)
+
+
+def waiting_slots(paths) -> dict:
+    """受付結果で保留（材料待ち・台帳のやり直し）になっている予想の、レース・時点ごとの一番早い届いた時刻。
+    統合は、締切までに届いた予想が保留のあいだ、受付の期限（締切＋10分）まで待つ（みに💚20261202-13 の残り2。
+    2026-12-02 たかむね決定「受付の期限まで待つ」）。読めない結果は飛ばす。"""
+    out: dict = {}
+    results = paths.data_dir / "mam" / "inbox_results"
+    if not results.exists():
+        return out
+    for f in sorted(results.glob("*.json")):
+        rec = _result(results, f.name)
+        if not rec or not isinstance(rec.get("pending"), list):
+            continue
+        try:
+            got = datetime.fromisoformat(str(rec.get("received_at")))
+        except ValueError:
+            continue
+        if got.tzinfo is None:
+            continue
+        for x in rec["pending"]:
+            key = (x.get("race_key"), x.get("time_point")) if isinstance(x, dict) else None
+            if key and all(isinstance(k, str) for k in key):
+                out[key] = min(out.get(key, got), got)
+    return out
 
 
 def import_inbox(paths, flags: dict | None = None) -> dict:
@@ -786,6 +818,8 @@ def import_inbox(paths, flags: dict | None = None) -> dict:
                            "already_accepted": prev.get("already_accepted", 0) + out["already_accepted"],
                            "rejected": (prev.get("rejected") or []) + out["rejected"],
                            **({"pending": out["pending"]} if out.get("pending") else {})}
+            if prev and not out.get("pending"):
+                live = True   # 保留が決着した（受け付けた・断った）：保留のあいだ待っていた統合を動かす
             new_ok = out["accepted"] - (prev.get("accepted", 0) if prev else 0)
             new_already = out["already_accepted"] - (prev.get("already_accepted", 0) if prev else 0)
             summary["accepted"] += new_ok
@@ -793,6 +827,9 @@ def import_inbox(paths, flags: dict | None = None) -> dict:
             summary["rejected"] += len(out["rejected"]) - (len(prev.get("rejected") or []) if prev else 0)
             if out.get("pending"):
                 summary["pending"] = summary.get("pending", 0) + len(out["pending"])
+                # 保留のあいだも毎回、予想・統合を動かす（締切までに届いた予想の保留で待っている統合を、期限前の最後の回で確定する）
+                if flags is not None:
+                    flags["live_needed"] = True
             if new_ok or new_already:
                 live = True
             now = datetime.now().astimezone().isoformat(timespec="seconds")

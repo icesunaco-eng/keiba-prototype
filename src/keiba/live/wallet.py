@@ -571,6 +571,11 @@ def run_live(paths, log=print, now: datetime | None = None, *, inbox_scan_starte
     clock = now or prediction_clock()
     # inbox を締切前に見始めた回は、その後に届く締切内の予想も次の見回りで確認してから確定する。
     mam_checked_at = min(clock, inbox_scan_started) if inbox_scan_started is not None else clock
+    try:   # 締切までに届いて保留中のまむの予想（受付の期限まで統合を待つ）。読めなければ待たない
+        from .mam import waiting_slots
+        waiting = waiting_slots(paths)
+    except Exception:
+        waiting = {}
     for (rk, tp), inp in sorted(inputs.items()):
         if tp == "result":
             continue
@@ -630,7 +635,8 @@ def run_live(paths, log=print, now: datetime | None = None, *, inbox_scan_starte
         # ---- あいす統合（別枠の参考予想）----
         if tp in INT_TIME_POINTS:
             try:
-                n_pred += _integrated(led, rk, tp, inp, g, models, version, done, mam_preds, state, mam_checked_at)
+                n_pred += _integrated(led, rk, tp, inp, g, models, version, done, mam_preds, state, mam_checked_at,
+                                      waiting=waiting, clock=clock)
             except Exception as exc:
                 _failed(failed, f"{rk}|{tp} の統合", exc)
     retry_now = bool(failed)   # 予想の失敗は締切＋10分までに毎回やり直す（精算だけの失敗は間隔をあけてよい）
@@ -772,6 +778,9 @@ def _mam_use(mp: dict, roster: list) -> tuple[bool, bool, str | None]:
     return True, True, None
 
 
+MAM_HOLD_MARGIN_MIN = 5   # 保留中のまむの予想を待つのは、受付の期限のこの分数前まで（見回りの間隔。期限の後は統合を作れない）
+
+
 def _mam_late(mp: dict, dl: datetime) -> bool:
     """まむの予想が締切より後に届いたか。届いた時刻が読めないものは、締切後として扱う（統合に入れない側に倒す）。"""
     try:
@@ -783,7 +792,8 @@ def _mam_late(mp: dict, dl: datetime) -> bool:
     return got > dl
 
 
-def _integrated(led, rk, tp, inp, g, models, version, done, mam_preds, state, mam_checked_at: datetime) -> int:
+def _integrated(led, rk, tp, inp, g, models, version, done, mam_preds, state, mam_checked_at: datetime,
+                waiting: dict | None = None, clock: datetime | None = None) -> int:
     """統合の3版を記録する。入力が欠けたら黙って外さず、理由を残して未配分にする。"""
     from datetime import timezone
     added = 0
@@ -819,6 +829,14 @@ def _integrated(led, rk, tp, inp, g, models, version, done, mam_preds, state, ma
             if mp is None:
                 if mam_checked_at <= dl:
                     continue  # 締切まではまむの予想を待つ
+                from .. import official
+                held = (waiting or {}).get((rk, tp))
+                limit = official.save_limit(rk, tp, r.get("post_time"))
+                # 締切までに届いた予想が保留中：受付の期限（締切＋10分）まで待つ（2026-12-02 たかむね決定）。ただし締切＋10分を
+                # 過ぎると統合を作れないので、待つのは期限前の最後の見回りの前まで（見回りは5分おき）。そこでまだ保留なら、まむ無しで確定する
+                if held is not None and held <= dl and limit is not None and \
+                        (clock or mam_checked_at) <= limit - timedelta(minutes=MAM_HOLD_MARGIN_MIN):
+                    continue
                 reasons.append("まむ：締切までに予想が無い")
             elif _mam_late(mp, dl):
                 # 締切より後に置かれた予想は、受け付けても統合には入れない（統合がまむを待つのは締切まで。みに💚20261202-1・-8 重大1）

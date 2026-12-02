@@ -2197,3 +2197,107 @@ def test_deadline_mark_matches_the_integration_wait(tmp_path):
         col.mark_deadlines()
         seen.append(bool(col.state.get("live_pending")))
     assert seen == [False, True, True, False]
+
+
+# ---- みに💚20261202-13 の残り2件（2026-12-02 たかむね決定）
+@pytest.mark.real_ctime
+def test_renaming_into_the_inbox_counts_as_placing_now(tmp_path):
+    """残り1「変更の記録も見る」：締切前の時刻のまま改名して置いても、置いた時刻は改名した今になる
+    （更新時刻と変更の記録の時刻の遅い方。変更の記録はあとから古くできない）。"""
+    import os
+    import time
+    from keiba.live import mam
+    hidden = tmp_path / ".a.json.tmp"
+    hidden.write_text("{}")
+    old = time.time() - 3600
+    os.utime(hidden, (old, old))
+    placed = tmp_path / "a.json"
+    os.replace(hidden, placed)
+    raw, at = mam._read_stable(placed)
+    assert abs(at.timestamp() - time.time()) < 60 and at.timestamp() > old + 3000
+    assert mam._placed_ns(placed.stat()) >= placed.stat().st_mtime_ns
+
+
+@pytest.mark.real_ctime
+def test_backdating_the_mtime_does_not_move_placing_earlier(tmp_path):
+    """残り1：更新時刻だけを締切前に書き換えても、置いた時刻は書き換えた今より前にならない。"""
+    import os
+    import time
+    from keiba.live import mam
+    f = tmp_path / "a.json"
+    f.write_text("{}")
+    os.utime(f, (1_000_000_000, 1_000_000_000))
+    _, at = mam._read_stable(f)
+    assert abs(at.timestamp() - time.time()) < 60
+
+
+@pytest.mark.parametrize("resolved", ["accepted", "expired"])
+def test_integration_waits_while_a_timely_mam_answer_is_held(tmp_path, monkeypatch, resolved):
+    """残り2「受付の期限まで待つ」：締切（14:40）前に置いた予想が保留のあいだ、統合はまむ無しで確定しない。
+    待つのは受付の期限（14:50）の5分前まで（期限の後は統合を作れないので、期限前の最後の見回りで確定する）。
+    受け付けたらまむ入り、まだ保留ならまむ無し。"""
+    from keiba import cli
+    from keiba.live import mam, wallet
+    orig = _with_ids()
+    try:
+        paths, col, inbox, res = _inbox(tmp_path)
+        _put(inbox, "a.json", dict(BASE, generated_at="2025-08-30T14:38:00+09:00", trios=ALL56),
+             when="2025-08-30T14:39:30+09:00")
+        ready = {"ok": False}
+        real = wallet.input_ready
+        monkeypatch.setattr(mam, "_validate", _held_until(mam._validate, ready))
+        at = {"t": datetime(2025, 8, 30, 14, 41, tzinfo=JST)}
+        monkeypatch.setattr(wallet, "prediction_clock", lambda: at["t"])
+        assert mam.import_inbox(paths)["pending"] == 1
+        run_live(paths, now=at["t"])
+        assert (RK, "1h", "int_market_ml_mam") not in _int_rows(paths)   # 保留中：まむ無しで確定しない
+        assert (RK, "1h", "int_market_ml") in _int_rows(paths)           # ほかの方式はふつうに作る
+        flags = {}
+        at["t"] = datetime(2025, 8, 30, 14, 44, tzinfo=JST)
+        mam.import_inbox(paths, flags)
+        assert flags.get("live_needed")   # 保留のあいだも毎回、予想・統合を動かす
+        run_live(paths, now=at["t"])
+        assert (RK, "1h", "int_market_ml_mam") not in _int_rows(paths)   # 期限の5分前（14:45）までは待つ
+        if resolved == "accepted":
+            ready["ok"] = True   # 材料がそろった：受け付けて、まむ入りの統合
+        # expired：期限前の最後の見回り（14:46）でもまだ保留：まむ無しで確定する（期限の後は統合を作れない）
+        at["t"] = datetime(2025, 8, 30, 14, 46, tzinfo=JST)
+        flags = {}
+        mam.import_inbox(paths, flags)
+        assert flags.get("live_needed")
+        run_live(paths, now=at["t"])
+        it = _int_rows(paths)[(RK, "1h", "int_market_ml_mam")]
+        assert ("mam" in it["inputs_used"]) == (resolved == "accepted")
+    finally:
+        jra.parse_card = orig
+
+
+def _held_until(validate, ready):
+    from keiba.live import mam
+
+    def wrapped(pred, state, inputs, pending_kind=None):
+        if not ready["ok"]:
+            if mam.wallet.prediction_clock() > datetime(2025, 8, 30, 14, 50, tzinfo=JST):
+                raise mam.Rejected("その時点の材料がそろわないまま、受付の期限を過ぎた")
+            raise mam.Held("その時点の材料（出馬表・オッズ）がそろっていない")
+        return validate(pred, state, inputs, pending_kind)
+    return wrapped
+
+
+def test_a_held_answer_placed_after_the_deadline_does_not_hold_the_integration(tmp_path, monkeypatch):
+    """残り2：待つのは締切までに届いた予想が保留のときだけ。締切後に置いた予想の保留では待たない。"""
+    from keiba.live import mam, wallet
+    orig = _with_ids()
+    try:
+        paths, col, inbox, res = _inbox(tmp_path)
+        _put(inbox, "a.json", dict(BASE, generated_at="2025-08-30T14:38:00+09:00", trios=ALL56),
+             when="2025-08-30T14:40:30+09:00")
+        monkeypatch.setattr(mam, "_validate", _held_until(mam._validate, {"ok": False}))
+        at = datetime(2025, 8, 30, 14, 41, tzinfo=JST)
+        monkeypatch.setattr(wallet, "prediction_clock", lambda: at)
+        assert mam.import_inbox(paths)["pending"] == 1
+        run_live(paths, now=at)
+        it = _int_rows(paths)[(RK, "1h", "int_market_ml_mam")]
+        assert "mam" not in it["inputs_used"]
+    finally:
+        jra.parse_card = orig
