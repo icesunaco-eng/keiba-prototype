@@ -522,7 +522,7 @@ def _payload(paths, pred: dict, v: dict, nums: list, inputs: dict, received: str
                                       "total": x.total})(allocate(probs, odds, a, calibrated=calibrated)) for a in ALLOC_METHODS},
         "odds_gate": gate, "notes": [pred.get("comment") or ""][:1], "generated_at": pred["generated_at"],
         "period": "live", "submitted_by": pred.get("author") or "mam",
-        # 届いた時刻。inbox と手の取り込みのどちらも、その原本の更新時刻を取り込む時刻で切る。
+        # 届いた時刻。inbox と手の取り込みのどちらも、置いた時刻を取り込む時刻で切る。
         # 統合に入れるのは、これが締切までの予想だけ（みに💚20261202-1・-8 重大1）
         "received_at": received,
     }
@@ -621,16 +621,15 @@ def _load(root: Path):
 
 def import_predictions(paths, file: Path, _ctx=None) -> dict:
     """ファイルを1つ取り込む（手で使う。見回りは import_inbox）。受付の期限は今の時計で見る（締切＋10分。official と同じ）。
-    統合に入れるかは、ファイルの更新時刻（届いた時刻）が締切までかで見る（inbox と同じ）。
+    統合に入れるかは、置いた時刻（更新時刻とctimeの遅い方）が締切までかで見る（inbox と同じ）。
     材料待ちは断る（手の取り込みはやり直しの仕組みが無い）。台帳の一時的な失敗は pending に出る（もう一度実行する）。"""
     got = _read_stable(Path(file))
     if got is None:
         return {"accepted": 0, "already_accepted": 0, "rejected": [],
                 "pending": [{"kind": "retry", "reason": "書き込み中のため、書き終わってから取り込む"}]}
-    raw, mtime = got
+    raw, placed_at = got
     data = json.loads(raw.decode("utf-8"))
-    # 届いた時刻は inbox と同じ決まり：ファイルを置いた時刻（更新時刻）。ただし取り込んだ時刻より後にはしない
-    received = min(mtime, wallet.prediction_clock())
+    received = min(placed_at, wallet.prediction_clock())
     return _import_data(paths, data, _ctx or _load(paths.data_dir / "live"), received, hold=False)
 
 
@@ -642,13 +641,15 @@ def _placed_ns(st) -> int:
 
 
 def _read_stable(f: Path) -> tuple[bytes, datetime] | None:
-    """1回開いて読んだバイト列と、その同じ版の更新時刻。読む間に書き換わった（大きさ・更新時刻が変わった）なら None
-    （書きかけ。次の見回りで読み直す。原本と時刻を同じ版から取る。みに💚20261121-4）。"""
+    """1回開いて読んだバイト列と、その同じ版を置いた時刻。
+    読む間に大きさ・更新時刻・ctimeが変わったら、次の見回りで読み直す。"""
     with f.open("rb") as fh:
         before = os.fstat(fh.fileno())
         raw = fh.read()
         after = os.fstat(fh.fileno())
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or len(raw) != after.st_size:
+    before_version = (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+    after_version = (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+    if before_version != after_version or len(raw) != after.st_size:
         return None
     seconds, nanoseconds = divmod(_placed_ns(after), 1_000_000_000)
     # 締切の1ナノ秒後も、締切より後として扱う。
@@ -689,7 +690,7 @@ def clear_live_needed(paths):
     (paths.data_dir / "mam" / LIVE_NAME).unlink(missing_ok=True)
 
 
-def _received(prev: dict | None, mtime: datetime, clock: datetime) -> datetime:
+def _received(prev: dict | None, placed_at: datetime, clock: datetime) -> datetime:
     """保留中の同じ原本は、最初の受付結果に残った到着時刻で扱う。"""
     if prev is not None:
         try:
@@ -699,31 +700,33 @@ def _received(prev: dict | None, mtime: datetime, clock: datetime) -> datetime:
         else:
             if first.tzinfo is not None:
                 return first
-    return min(mtime, clock)
+    return min(placed_at, clock)
+
+
+def _remember_waiting(slots: dict, rec: dict | None):
+    """レース・時点ごとに、保留中の予想が最初に届いた時刻を残す。"""
+    if not rec or not isinstance(rec.get("pending"), list):
+        return
+    try:
+        got = datetime.fromisoformat(str(rec.get("received_at")))
+    except ValueError:
+        return
+    if got.tzinfo is None:
+        return
+    for item in rec["pending"]:
+        if isinstance(item, dict):
+            key = (item.get("race_key"), item.get("time_point"))
+            if all(isinstance(k, str) for k in key):
+                slots[key] = min(slots.get(key, got), got)
 
 
 def waiting_slots(paths) -> dict:
-    """受付結果で保留（材料待ち・台帳のやり直し）になっている予想の、レース・時点ごとの一番早い届いた時刻。
-    統合は、締切までに届いた予想が保留のあいだ、受付の期限（締切＋10分）まで待つ（みに💚20261202-13 の残り2。
-    2026-12-02 たかむね決定「受付の期限まで待つ」）。読めない結果は飛ばす。"""
+    """この回に inbox を取り込んでいないときは、残っているファイルの受付結果から保留を読む。"""
+    mam = paths.data_dir / "mam"
     out: dict = {}
-    results = paths.data_dir / "mam" / "inbox_results"
-    if not results.exists():
-        return out
-    for f in sorted(results.glob("*.json")):
-        rec = _result(results, f.name)
-        if not rec or not isinstance(rec.get("pending"), list):
-            continue
-        try:
-            got = datetime.fromisoformat(str(rec.get("received_at")))
-        except ValueError:
-            continue
-        if got.tzinfo is None:
-            continue
-        for x in rec["pending"]:
-            key = (x.get("race_key"), x.get("time_point")) if isinstance(x, dict) else None
-            if key and all(isinstance(k, str) for k in key):
-                out[key] = min(out.get(key, got), got)
+    for f in (mam / "inbox").glob("*.json"):
+        if not f.name.startswith(".") and f.is_file():
+            _remember_waiting(out, _result(mam / "inbox_results", f.name))
     return out
 
 
@@ -737,9 +740,13 @@ def import_inbox(paths, flags: dict | None = None) -> dict:
       結果と inbox の中身が違えば読み直す（みに💚20261202-8 要修正3）。控えが壊れていたら、結果のファイルと台帳から作り直す
     - 受け付けた・受け付け済みに戻した予想があれば、印のファイル（data/mam/inbox_live_needed.json）を残す。見回りが予想・統合を動かす印を保存してから消す
       （受付の後で止まっても、次の見回りで統合が動く。みに💚20261202-1 要修正3・-8 要修正2）
-    flags：渡すと、この回に予想・統合を動かす要があるか（live_needed）を入れる（控えを書けなかった回でも見回りが使う）。"""
+    flags：見回りへ、予想・統合を動かす印（live_needed）と保留の到着時刻（waiting_slots）を渡す。
+    受付結果を書けない回でも、同じ回の統合は保留を認識できる。"""
     mam = paths.data_dir / "mam"
     inbox, results, index_path = mam / "inbox", mam / "inbox_results", mam / INDEX_NAME
+    waiting: dict = {}
+    if flags is not None:
+        flags["waiting_slots"] = waiting
     if not inbox.exists():
         return {"files": 0}
     try:
@@ -759,12 +766,13 @@ def import_inbox(paths, flags: dict | None = None) -> dict:
         except FileNotFoundError:
             continue   # 一覧の後に消えた・動いた
         except OSError:
-            busy += 1   # 開けない（権限など）。次の見回りで読み直す
-            continue
+            got = None   # 開けない（権限など）。次の見回りで読み直す
         if got is None:
             busy += 1
+            if flags is not None:
+                _remember_waiting(waiting, _result(results, f.name))
             continue
-        raw, mtime = got
+        raw, placed_at = got
         digest = hashlib.sha256(raw).hexdigest()
         rec = _result(results, f.name)
         ent = index.get(f.name) if isinstance(index.get(f.name), dict) else {}
@@ -779,11 +787,11 @@ def import_inbox(paths, flags: dict | None = None) -> dict:
                     index[f.name] = {"sha256": digest, "read_at": rec["read_at"]}   # 結果は書けて控えを書けなかった
                     changed = True
                 continue
-            todo.append((f, raw, digest, mtime, rec))   # 材料待ち・一時的な失敗のやり直し
+            todo.append((f, raw, digest, placed_at, rec))   # 材料待ち・一時的な失敗のやり直し
         elif ent.get("sha256") == digest and not ent.get("pending") and rec is None:
             continue   # 控えには済んだとあり、結果のファイルが無い・読めない：読み直さない（前の受付結果を今の状態で上書きしない）
         else:
-            todo.append((f, raw, digest, mtime, None))
+            todo.append((f, raw, digest, placed_at, None))
     errors = []
     try:
         if live:
@@ -801,8 +809,9 @@ def import_inbox(paths, flags: dict | None = None) -> dict:
     clock = wallet.prediction_clock()
     summary = {"files": len(todo), "accepted": 0, "already_accepted": 0, "rejected": 0, "unreadable": 0,
                **({"busy": busy} if busy else {})}
-    for f, raw, digest, mtime, prev in todo:
-        received = _received(prev, mtime, clock)
+    for f, raw, digest, placed_at, prev in todo:
+        received = _received(prev, placed_at, clock)
+        rec = prev
         try:
             try:
                 data = json.loads(raw.decode("utf-8"))
@@ -827,7 +836,6 @@ def import_inbox(paths, flags: dict | None = None) -> dict:
             summary["rejected"] += len(out["rejected"]) - (len(prev.get("rejected") or []) if prev else 0)
             if out.get("pending"):
                 summary["pending"] = summary.get("pending", 0) + len(out["pending"])
-                # 保留のあいだも毎回、予想・統合を動かす（締切までに届いた予想の保留で待っている統合を、期限前の最後の回で確定する）
                 if flags is not None:
                     flags["live_needed"] = True
             if new_ok or new_already:
@@ -844,6 +852,9 @@ def import_inbox(paths, flags: dict | None = None) -> dict:
                 summary["pending"] = summary.get("pending", 0) + 1
             else:
                 errors.append(f"{f.name}: {exc!r}"[:300])
+        finally:
+            if flags is not None:
+                _remember_waiting(waiting, rec)
     if live:   # 結果を書けなかったファイルでも、受け付けた予想があれば印を残す
         try:
             _mark_live(mam)

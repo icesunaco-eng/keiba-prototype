@@ -4,7 +4,7 @@ import json
 import os
 import sqlite3
 from contextlib import redirect_stdout
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,9 +12,9 @@ import pytest
 
 from keiba import cli
 from keiba.ledger import Ledger
-from keiba.live import mam, wallet
+from keiba.live import jra, mam, wallet
 from keiba.live.collector import Collector, JST
-from tests.test_live_wallet import ALL56, GOOD, RK, RK2, _inbox, _int_rows, _put, _result, _rows_of, _two_races
+from tests.test_live_wallet import ALL56, GOOD, RK, RK2, _inbox, _int_rows, _put, _result, _rows_of, _setup, _two_races
 
 
 @pytest.mark.parametrize("entry", ["inbox", "manual"])
@@ -38,7 +38,9 @@ def test_arrival_in_the_fraction_after_cutoff_is_excluded_from_integration(tmp_p
 def test_manual_import_gets_bytes_and_mtime_from_same_open_file(tmp_path, monkeypatch):
     paths, _, inbox, _ = _inbox(tmp_path)
     reply = _put(inbox, "a.json", GOOD, when="2025-08-30T14:40:01+09:00")
-    other = _put(inbox, "replacement.part", dict(GOOD, comment="別原本"), when="2025-08-30T14:39:59+09:00")
+    other_inbox = tmp_path / "replacement_inbox"
+    other_inbox.mkdir()
+    _put(other_inbox, reply.name, dict(GOOD, comment="別原本"), when="2025-08-30T14:39:59+09:00")
     real_open = Path.open
 
     class ReplacingAfterRead:
@@ -57,7 +59,9 @@ def test_manual_import_gets_bytes_and_mtime_from_same_open_file(tmp_path, monkey
 
         def read(self):
             data = self.stream.read()
-            os.replace(other, reply)
+            # 親ディレクトリを付け替え、開いているファイルのctimeを変えずに同じパスで別原本を見せる。
+            os.replace(inbox, tmp_path / "old_inbox")
+            os.replace(other_inbox, inbox)
             return data
 
     def open_with_replacement(path, mode="r", *args, **kwargs):
@@ -299,3 +303,114 @@ def test_quiet_tick_does_not_finalize_before_scanning_the_cutoff(tmp_path, monke
     assert key not in _int_rows(paths)
     cli.cmd_collect(paths, SimpleNamespace(action="tick"))
     assert _int_rows(paths)[key]["formal_probability"]
+
+
+@pytest.mark.real_ctime
+def test_inbox_reader_retries_when_only_ctime_changes(tmp_path, monkeypatch):
+    reply = tmp_path / "a.json"
+    reply.write_bytes(b"{}")
+    stat = reply.stat()
+    changed = SimpleNamespace(st_size=stat.st_size, st_mtime_ns=stat.st_mtime_ns,
+                              st_ctime_ns=stat.st_ctime_ns + 1)
+    with monkeypatch.context() as m:
+        stats = iter((stat, changed))
+        m.setattr(mam.os, "fstat", lambda fd: next(stats))
+        assert mam._read_stable(reply) is None
+    assert mam._read_stable(reply)[0] == b"{}"
+
+
+@pytest.fixture
+def quiet_held_reply(tmp_path, monkeypatch, capsys):
+    """14:40 締切の1レース。追加取得のない見回りで、まむの行だけ一時的に台帳へ書けない。"""
+    parse_card = jra.parse_card
+    monkeypatch.setattr(jra, "parse_card",
+                        lambda page: [dict(c, horse_id=f"H{int(c['horse_number']) - 1:04d}") for c in parse_card(page)])
+    paths, _ = _setup(tmp_path)
+    clock = datetime(2025, 8, 30, 14, 35, tzinfo=JST)
+    monkeypatch.setattr(wallet, "prediction_clock", lambda: clock)
+    monkeypatch.setattr(Ledger, "_now", lambda self: clock.astimezone(timezone.utc).isoformat(timespec="seconds"))
+    monkeypatch.setattr(cli, "_notify", lambda *args: None)
+    assert mam.export_packets(paths, now=lambda: clock)
+    inbox = tmp_path / "mam" / "inbox"
+    inbox.mkdir()
+    reply = _put(inbox, "a.json", dict(GOOD, trios=ALL56), when="2025-08-30T14:39:30+09:00")
+    results = tmp_path / "mam" / "inbox_results"
+
+    def quiet(col, notify):
+        col.now = lambda: clock
+        col.mark_deadlines()
+        col._write_state()
+        return {"saved": 0}
+
+    monkeypatch.setattr(Collector, "tick", quiet)
+    add_prediction = Ledger.add_prediction
+    env = SimpleNamespace(paths=paths, reply=reply, results=results, locked=True,
+                          key=(RK, "1h", "int_market_ml_mam"))
+
+    def add_with_lock(self, rk, tp, method, *args):
+        if method == "text_ai" and env.locked:
+            raise sqlite3.OperationalError("database is locked")
+        return add_prediction(self, rk, tp, method, *args)
+
+    monkeypatch.setattr(Ledger, "add_prediction", add_with_lock)
+
+    def tick(at):
+        nonlocal clock
+        clock = datetime.fromisoformat(f"2025-08-30T{at}+09:00")
+        cli.cmd_collect(paths, SimpleNamespace(action="tick"))
+        return json.loads(capsys.readouterr().out.splitlines()[-1])
+
+    env.tick = tick
+    return env
+
+
+def test_an_ongoing_hold_at_the_five_minute_boundary_keeps_an_integration(quiet_held_reply):
+    env = quiet_held_reply
+    assert env.tick("14:40:00")["mam_inbox"]["pending"] == 1
+    assert env.key not in _int_rows(env.paths)
+    env.tick("14:45:00")
+    env.tick("14:50:00.001000")  # 次回は呼び出しの時点で受付期限を1 ms過ぎている。
+    row = _int_rows(env.paths).get(env.key)
+    assert row is not None
+    assert "mam" not in row["inputs_used"] and not row["formal_probability"]
+    assert any("保留" in reason for reason in row["reasons"])
+
+
+def test_a_pending_reply_holds_integration_even_if_its_receipt_cannot_be_written(quiet_held_reply, monkeypatch):
+    env = quiet_held_reply
+    write_atomic = mam._write_atomic
+
+    def fail_receipt(path, body):
+        if path.parent == env.results:
+            raise OSError("受付結果を保存できない")
+        write_atomic(path, body)
+
+    with monkeypatch.context() as m:
+        m.setattr(mam, "_write_atomic", fail_receipt)
+        first = env.tick("14:41:00")
+    assert first["mam_inbox"]["pending"] == 1 and first["mam_inbox_error"]
+    assert not (env.results / env.reply.name).exists()
+    assert env.key not in _int_rows(env.paths)
+    env.locked = False
+    second = env.tick("14:44:00")
+    assert second["saved"] == 0 and second["mam_inbox"]["accepted"] == 1
+    assert _int_rows(env.paths)[env.key]["formal_probability"]
+
+
+@pytest.mark.parametrize("change", ["busy", "removed", "rejected_replacement"])
+def test_a_waiting_slot_is_revisited_when_the_inbox_file_changes(quiet_held_reply, monkeypatch, change):
+    env = quiet_held_reply
+    assert env.tick("14:41:00")["mam_inbox"]["pending"] == 1
+    assert env.key not in _int_rows(env.paths)
+    if change == "busy":
+        read_stable = mam._read_stable
+        monkeypatch.setattr(mam, "_read_stable", lambda f: None if f == env.reply else read_stable(f))
+    elif change == "removed":
+        env.reply.rename(env.reply.with_suffix(".moved"))
+    else:
+        _put(env.reply.parent, env.reply.name, dict(GOOD, schema="unknown"))
+
+    assert env.tick("14:46:00")["saved"] == 0
+    row = _int_rows(env.paths).get(env.key)
+    assert row is not None
+    assert "mam" not in row["inputs_used"] and not row["formal_probability"]

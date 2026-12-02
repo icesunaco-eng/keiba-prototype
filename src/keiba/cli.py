@@ -231,7 +231,8 @@ def _take_inbox(paths, col, out: dict):
     """まむの返し先（data/mam/inbox/）の新しい中身を取り込む。失敗しても収集は止めない（次の回に同じ中身を読み直す）。
     受け付けた・受け付け済みに戻した予想があれば、予想・統合を動かす印を立てる（新しいページが無い回でも、統合が動く）。
     取り込みは印のファイル（data/mam/inbox_live_needed.json）も残す。見回りの状態に印を保存してからそのファイルを消すので、
-    受付の後・印の保存の前に止まっても、次の回でこの印を拾ってやり直す（みに💚20261202-1 要修正3・-8 要修正2）。"""
+    受付の後・印の保存の前に止まっても、次の回でこの印を拾ってやり直す（みに💚20261202-1 要修正3・-8 要修正2）。
+    この回に分かった保留は、受付結果の保存が一時的に失敗しても統合へ渡す。"""
     from .live import mam
     try:
         flags: dict = {}
@@ -259,6 +260,7 @@ def _take_inbox(paths, col, out: dict):
             mam.clear_live_needed(paths)
         except OSError:
             pass   # 消せなければ、次の回にもう一度動かすだけ
+    return flags.get("waiting_slots")
 
 
 def cmd_collect(paths, args):
@@ -273,13 +275,14 @@ def cmd_collect(paths, args):
             col = Collector(root)
             out = col.tick(notify=_notify)
             inbox_scan_started = prediction_clock()
-            _take_inbox(paths, col, out)   # まむの予想は、予想・統合より先に取り込む（統合のまむ入りに間に合わせる）
+            # この回に取り込んだ予想と保留を、同じ回の統合で使う。
+            inbox_waiting = _take_inbox(paths, col, out)
             if col.live_pending():   # 新しいページ・取りやめ・前の回の失敗のどれかがある
                 from datetime import date as _date
                 # 前の回が最後まで終わっていない（途中で止まった・失敗した）か。今日の月を、始める印と同じ保存で月次の書く予定に足す
                 interrupted = col.live_started({_date.today().strftime("%Y-%m")})
                 try:
-                    out["live"] = run_live(paths, inbox_scan_started=inbox_scan_started)
+                    out["live"] = run_live(paths, inbox_scan_started=inbox_scan_started, inbox_waiting=inbox_waiting)
                     out["mam_packets"] = _place(paths, col, _due(paths, col, out), out)   # 締切前で置けていない時点だけ。締切を過ぎた時点は置かない
                     months: set = set()
                     if out["live"].get("settled") or interrupted:
@@ -290,7 +293,8 @@ def cmd_collect(paths, args):
                         months = {x.strftime("%Y-%m") for x in days} | set(out["live"].get("months") or [])
                     review_failed = _write_reviews(paths, col, months)
                     failed = out["live"].get("failed")   # 一部のレース・方式だけの失敗：ほかは書けている。次の回にやり直す
-                    new = col.live_finished((failed or []) + review_failed, out["live"].get("retry_now", True))
+                    new = col.live_finished((failed or []) + review_failed, out["live"].get("retry_now", True),
+                                            mam_waiting=out["live"].get("mam_waiting", False))
                     if new:
                         _notify("予想・精算の一部に失敗", "; ".join(new)[:120])
                 except Exception as exc:  # 予想の失敗で収集を止めない（次の回にやり直す）

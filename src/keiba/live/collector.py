@@ -627,18 +627,19 @@ class Collector:
         self._write_state()
         return before
 
-    def live_finished(self, failures: list[str], retry_now: bool = True) -> list[str]:
+    def live_finished(self, failures: list[str], retry_now: bool = True, *, mam_waiting: bool = False) -> list[str]:
         """予想・精算の結果を残す（failures が空なら成功）。返すのは、まだ知らせていない失敗。
         同じ失敗は直るまで1回だけ知らせる。別の失敗は、前の失敗が続いていても知らせる。
-        精算だけの同じ失敗が続くなら（台帳の壊れた行は直らない）、やり直しの間隔をあける。"""
+        精算だけの同じ失敗が続くなら（台帳の壊れた行は直らない）、やり直しの間隔をあける。
+        まむを待って統合を保留したときは、次の見回りでも統合を判定する。"""
         told = self.state.get("live_failures", [])
         new = [f for f in failures if f not in told]
         self.state["live_failures"] = (told + new)[-200:] if failures else []
-        self.state["live_pending"] = bool(failures)
+        self.state["live_pending"] = bool(failures) or mam_waiting
         self.state["live_running"] = bool(failures)
         if not failures:
             self.state.pop("live_months", None)   # 最後まで終わった（月次の書く予定は review_months に残っている）
-        if failures and not new and not retry_now:
+        if failures and not new and not retry_now and not mam_waiting:
             self.state["live_retry_at"] = (self.now() + timedelta(minutes=LIVE_RETRY_MINUTES)).isoformat(timespec="seconds")
         else:
             self.state.pop("live_retry_at", None)
