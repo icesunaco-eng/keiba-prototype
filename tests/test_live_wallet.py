@@ -1830,6 +1830,8 @@ def test_mam_inbox_index_recovery_keeps_old_results(tmp_path):
 
 def test_mam_inbox_reads_one_version(tmp_path, monkeypatch):
     """💚20261121-4 要修正：読む間に書き換わったファイルは、この回は読まない（原本と時刻を同じ版から取る）。次の回に読む。"""
+    from types import SimpleNamespace
+
     from keiba.live import mam
     paths, col, inbox, res = _inbox(tmp_path)
     _put(inbox, "a.json", GOOD)
@@ -1840,7 +1842,7 @@ def test_mam_inbox_reads_one_version(tmp_path, monkeypatch):
         st = real(fd)
         calls.append(1)
         if len(calls) == 2:   # 読んだ後の大きさが変わった（書き足された）
-            return type("S", (), {"st_size": st.st_size + 1, "st_mtime_ns": st.st_mtime_ns + 1, "st_mtime": st.st_mtime})()
+            return SimpleNamespace(st_size=st.st_size + 1, st_mtime_ns=st.st_mtime_ns + 1, st_ctime_ns=st.st_ctime_ns + 1)
         return st
     monkeypatch.setattr(mam.os, "fstat", moving)
     assert mam.import_inbox(paths) == {"files": 0, "busy": 1}
