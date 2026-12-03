@@ -12,6 +12,11 @@ REPO=$(cd "$(dirname "$0")/../.." && pwd)
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$REPO/data/app/app.log"
 REMOTE_PORT=8766
+# bootout は登録が消えきる前に戻ることがあり、すぐ bootstrap すると「Bootstrap failed: 5」になる（2026-12-04 に Mac で起きた）。
+# 消えるまで PAUSE 秒おきに WAIT_TRIES 回まで見て待つ。登録も BOOT_TRIES 回まで試す。
+PAUSE=${KEIBA_AUTOSTART_PAUSE:-1}
+WAIT_TRIES=10
+BOOT_TRIES=3
 valid_remote_name() {
   # plist のシェル引数に使う名前。ASCII の小文字・数字・ハイフン・点だけ受ける。
   case "$1" in
@@ -41,6 +46,24 @@ job_state() {
     *"Could not find service"*|*"could not find service"*|*"No such process"*) echo absent ;;
     *) echo unknown ;;
   esac
+}
+# 登録が消えるまで待つ。消えたら 0、待ちきれなかったら 1
+wait_gone() {
+  TRY=0
+  while [ "$(job_state)" != absent ]; do
+    TRY=$((TRY + 1))
+    [ "$TRY" -le "$WAIT_TRIES" ] || return 1
+    sleep "$PAUSE"
+  done
+}
+# plist を登録する。断られたら少し待って、BOOT_TRIES 回まで試す
+bootstrap_plist() {
+  TRY=1
+  until launchctl bootstrap "gui/$(id -u)" "$1"; do
+    [ "$TRY" -lt "$BOOT_TRIES" ] || return 1
+    TRY=$((TRY + 1))
+    sleep "$PAUSE"
+  done
 }
 case "$1" in
 install)
@@ -86,11 +109,16 @@ PL
     echo "今の自動起動を止められなかったよ（launchctl bootout が失敗）。今の plist はそのまま：${PLIST}" >&2
     exit 1
   fi
-  if ! launchctl bootstrap "gui/$(id -u)" "$NEW"; then
+  if [ "$ST" = loaded ] && ! wait_gone; then
+    rm -rf "$TMPD" || true
+    echo "今の自動起動が止まりきらなかったよ（${WAIT_TRIES}回見て待った）。少し待ってから、もう一度 install してね。plist はそのまま：${PLIST}" >&2
+    exit 1
+  fi
+  if ! bootstrap_plist "$NEW"; then
     rm -rf "$TMPD" || true
     echo "新しい設定で登録できなかったよ（launchctl bootstrap が失敗）。plist は前のまま：${PLIST}" >&2
     if [ "$ST" = loaded ] && [ -f "$PLIST" ]; then
-      if launchctl bootstrap "gui/$(id -u)" "$PLIST"; then
+      if bootstrap_plist "$PLIST"; then
         echo "前の設定で登録し直したよ" >&2
       else
         echo "前の設定でも登録し直せなかったよ。sh ${0} status で確認してね" >&2
@@ -102,8 +130,9 @@ PL
     # 動いている設定とディスクの設定がずれないように、新しい登録を外して前の状態に戻す
     echo "新しい plist を置けなかったよ（${PLIST}）。新しい登録を外して前の状態に戻すね" >&2
     launchctl bootout "gui/$(id -u)/$LABEL" || echo "新しい登録を外せなかったよ。sh ${0} status で確認してね" >&2
+    wait_gone || echo "新しい登録が止まりきらなかったよ。sh ${0} status で確認してね" >&2
     if [ "$ST" = loaded ] && [ -f "$PLIST" ]; then
-      if launchctl bootstrap "gui/$(id -u)" "$PLIST"; then
+      if bootstrap_plist "$PLIST"; then
         echo "前の設定で登録し直したよ" >&2
       else
         echo "前の設定でも登録し直せなかったよ。sh ${0} status で確認してね" >&2
@@ -125,7 +154,7 @@ uninstall)
     echo "止められなかったよ（launchctl bootout が失敗）。plist はそのまま残した：${PLIST}" >&2
     exit 1
   fi
-  if [ "$(job_state)" != absent ]; then
+  if ! wait_gone; then
     echo "まだ止まっていない、または状態が分からないよ。plist はそのまま：${PLIST}" >&2
     exit 1
   fi
