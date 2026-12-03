@@ -219,6 +219,8 @@ def auto_refresh(ctx, src) -> bool:
 
 
 def where_text(ctx) -> str:
+    if ctx.get("lan") and ctx.get("tailnet"):
+        return "同じWi-FiのiPhoneと、Tailscale でつないだ自分の端末から、合言葉を入れて開けるよ"
     if ctx.get("lan"):
         return "同じWi-FiのiPhoneからも、合言葉で開けるようにしているよ"
     if ctx.get("tailnet"):
@@ -1344,7 +1346,8 @@ def csv_cell(v):
 
 
 def login_page(ctx, error: str = "") -> str:
-    body = (f'<h1>合言葉</h1><p class="lead">同じWi-Fiから開くときだけ聞くよ</p>'
+    hint = "Tailscale でつないだ端末から開くときに聞くよ" if ctx.get("remote") else "同じWi-Fiから開くときだけ聞くよ"
+    body = (f'<h1>合言葉</h1><p class="lead">{hint}</p>'
             + (f'<div class="err">{h(error)}</div>' if error else "")
             + '<form method="post" action="/login"><div class="card"><label for="pw">合言葉</label>'
             '<input id="pw" name="passphrase" type="password" autocomplete="current-password" autofocus></div>'

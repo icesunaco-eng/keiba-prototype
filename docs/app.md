@@ -66,6 +66,7 @@
 
 - Host がこのMac（127.0.0.1／localhost）以外なら断る（`--lan` のときは、このMacのWi-Fiの住所と「名前.local」も受ける）
 - 外から用の入口（`--remote-port`）は、このMacの入口とは別の番号で 127.0.0.1 にだけつなぐ。Host は `--remote-name` の名前（と 127.0.0.1 のその番号）だけ受け、送信の Origin は `https://その名前` だけ受ける。中継は 127.0.0.1 から来るので、この入口ではどこから来ても合言葉が要る（このMacの中とはみなさない）。合言葉の失敗は入口全体で数える
+- Tailscale の中継先は外から用の 8766 を使う。Mac 用の 8765 は Serve からの中継を断る。Funnel と分かる通信は両方の入口で断る
 - 書き込み（POST）は、起動ごとに作る合言葉が合い、よそのページからの送信でないときだけ受け付ける
 - JavaScript は使わない。外部のファイル（フォント・CDN）も読み込まない
 
@@ -86,9 +87,10 @@
 3. `~/keiba-prototype/.env`（git には上げない）に `KEIBA_APP_PASSPHRASE=10文字以上の合言葉` を書く（`--lan` と同じ合言葉）
 4. Mac の名前（`tailscale status` などで見える `名前.tailXXXX.ts.net`）で、`sh tools/app/autostart.sh install --tailscale 名前.tailXXXX.ts.net`。外から用の入口が `127.0.0.1:8766` にできる（このMacの入口 8765 は今までどおり）
 5. Mac で `tailscale serve --bg http://127.0.0.1:8766`（HTTPS で tailnet の中だけに出す。Mac を再起動しても残る。止めるときは `tailscale serve reset`）
-6. iPhone の Tailscale をオンにして、Safari で `https://名前.tailXXXX.ts.net/` を開き、合言葉を入れる（30日おぼえる。合言葉を変えると前のログインは使えなくなる）
+6. iPhone の Tailscale をオンにして、Safari で `https://名前.tailXXXX.ts.net/` を開き、合言葉を入れる（30日おぼえる。合言葉を変えて起動し直すと前のログインは使えなくなる）
 
 - Mac が起きていて、ネットにつながっているときだけ見られる
+- 自動起動の設定では `--lan` と `--tailscale` のどちらか一つを選ぶ。登録後は `sh tools/app/autostart.sh status` で入口の応答を確かめる
 - 止めるとき：`tailscale serve reset` と `sh tools/app/autostart.sh install`（`--tailscale` なしで入れ直す）
 - Tailscale の Personal（無料）は非商用の使い方だけ（2026-12-03 に料金のページで確認）
 

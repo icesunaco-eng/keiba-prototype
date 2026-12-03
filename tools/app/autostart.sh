@@ -11,22 +11,29 @@ LABEL=com.heroines.keiba-app
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$REPO/data/app/app.log"
-LAN=""
-[ "$2" = "--lan" ] && LAN=" --lan"
 REMOTE_PORT=8766
-if [ "$2" = "--tailscale" ]; then
-  # 名前は plist（シェルの一行）に入るので、英小文字・数字・ハイフン・点だけ受ける（改行なども、文字列全体で断る）
-  case "${3:-}" in
-    ""|*[!a-z0-9.-]*|.*|*.|-*|*-|*..*|*.-*|*-.*) TS_OK= ;;
-    *.*) TS_OK=1 ;;
-    *) TS_OK= ;;
+valid_remote_name() {
+  # plist のシェル引数に使う名前。ASCII の小文字・数字・ハイフン・点だけ受ける。
+  case "$1" in
+    ""|*[!abcdefghijklmnopqrstuvwxyz0123456789.-]*|.*|*.|-*|*-|*..*|*.-*|*-.*) return 1 ;;
+    *.*) ;;
+    *) return 1 ;;
   esac
-  if [ -z "$TS_OK" ]; then
-    echo "--tailscale の後に Tailscale の名前（例：mac.tailXXXX.ts.net）を書いてね" >&2
-    exit 2
-  fi
-  LAN=" --remote-port ${REMOTE_PORT} --remote-name $3"
-fi
+  [ "${#1}" -le 253 ] || return 1
+  NAME_REST=$1
+  while :; do
+    LABEL_PART=${NAME_REST%%.*}
+    [ "${#LABEL_PART}" -le 63 ] || return 1
+    case "$NAME_REST" in
+      *.*) NAME_REST=${NAME_REST#*.} ;;
+      *) return 0 ;;
+    esac
+  done
+}
+usage() {
+  echo "使い方: sh $0 install [--lan | --tailscale 名前] / uninstall / status" >&2
+  exit 2
+}
 # 登録の状態：loaded（入っている）／absent（入っていない）／unknown（調べられなかった）
 job_state() {
   if OUT=$(launchctl print "gui/$(id -u)/$LABEL" 2>&1); then echo loaded; return; fi
@@ -37,6 +44,19 @@ job_state() {
 }
 case "$1" in
 install)
+  APP_ARGS=""
+  case "$#:${2:-}" in
+    1:) ;;
+    2:--lan) APP_ARGS=" --lan" ;;
+    3:--tailscale)
+      if ! valid_remote_name "$3"; then
+        echo "--tailscale の後に Tailscale の名前（例：mac.tailXXXX.ts.net）を書いてね" >&2
+        exit 2
+      fi
+      APP_ARGS=" --remote-port ${REMOTE_PORT} --remote-name $3"
+      ;;
+    *) usage ;;
+  esac
   mkdir -p "$REPO/data/app" "$(dirname "$PLIST")"
   # 新しい plist は一時フォルダに書き、登録できてから置き換える（失敗したら今の plist をそのまま残す）
   TMPD=$(mktemp -d "${TMPDIR:-/tmp}/keiba-app.XXXXXX")
@@ -46,7 +66,7 @@ install)
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>$LABEL</string>
-<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>cd "$REPO" &amp;&amp; { bin/keiba app --help 2>/dev/null | grep -q -- --notify || { echo "確認アプリが無い版なので起動しない（ブランチを確認してね）"; exit 0; }; } &amp;&amp; exec bin/keiba app --notify${LAN} --port 8765</string></array>
+<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>cd "$REPO" &amp;&amp; { bin/keiba app --help 2>/dev/null | grep -q -- --notify || { echo "確認アプリが無い版なので起動しない（ブランチを確認してね）"; exit 0; }; } &amp;&amp; exec bin/keiba app --notify${APP_ARGS} --port 8765</string></array>
 <key>EnvironmentVariables</key><dict><key>PYTHONUNBUFFERED</key><string>1</string></dict>
 <key>RunAtLoad</key><true/>
 <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
@@ -93,7 +113,7 @@ PL
     exit 1
   fi
   rm -rf "$TMPD" || true
-  echo "入れたよ：${PLIST}（ログ ${LOG}）"
+  echo "自動起動を登録したよ：${PLIST}（起動の確認は sh $0 status。ログ ${LOG}）"
   ;;
 uninstall)
   ST=$(job_state)
@@ -134,6 +154,7 @@ status)
         echo "外から用の入口：http://127.0.0.1:${REMOTE_PORT}/（合言葉を求めている。Tailscale の serve の中継先）"
       else
         echo "外から用の入口が答えていないよ（HTTP ${CODE:-なし}。ログ ${LOG}）"
+        exit 1
       fi
     fi
   elif [ "$ST" = absent ]; then
@@ -144,5 +165,5 @@ status)
     exit 4
   fi
   ;;
-*) echo "使い方: sh ${0} install|uninstall|status"; exit 2 ;;
+*) usage ;;
 esac

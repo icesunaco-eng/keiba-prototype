@@ -7,7 +7,12 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPMessage
+from http.cookies import SimpleCookie
 from http.server import ThreadingHTTPServer
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -487,9 +492,10 @@ TS_NAME = "mac-mini.tail1234.ts.net"
 
 
 @pytest.fixture
-def remote_server(live_paths, tmp_path):
+def remote_server(live_paths, tmp_path, request):
     from keiba.app.server import remote_hosts
-    app = App(live_paths, tmp_path / "p.sqlite", passphrase="kusamochi-2026", lan=False, remote_name=TS_NAME)
+    app = App(live_paths, tmp_path / "p.sqlite", passphrase="kusamochi-2026",
+              lan=getattr(request, "param", False), remote_name=TS_NAME)
     servers, ports = [], {}
     for kind in ("mac", "remote"):
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), None)
@@ -503,6 +509,7 @@ def remote_server(live_paths, tmp_path):
     for httpd in servers:
         httpd.shutdown()
         httpd.server_close()
+    app.store.close()
 
 
 def _req_cookie(port, path, data, host, origin, cookie):
@@ -532,6 +539,112 @@ def test_remote_entrance_needs_passphrase_even_from_this_mac(remote_server):
     assert _req(mp, "/races", host=TS_NAME)[0] == 403                  # このMacの入口は Tailscale の名前を受けない
 
 
+def _handler_for_headers(handler_type, *headers):
+    handler = handler_type.__new__(handler_type)
+    handler.client_address = ("127.0.0.1", 0)
+    handler.headers = HTTPMessage()
+    for key, value in headers:
+        handler.headers[key] = value
+    return handler
+
+
+def test_mac_entrance_rejects_forwarded_requests(remote_server):
+    app, ports = remote_server
+    port = ports["mac"]
+    headers = ("Host", f"127.0.0.1:{port}")
+    handler_type = make_handler(app, port)
+    assert _handler_for_headers(handler_type, headers)._host_ok()
+    forwarded = _handler_for_headers(handler_type, headers, ("X-Forwarded-Host", TS_NAME))
+    assert not forwarded._host_ok()
+
+
+def test_remote_entrance_rejects_funnel_requests(remote_server):
+    from keiba.app.server import remote_hosts
+    app, ports = remote_server
+    port = ports["remote"]
+    handler_type = make_handler(app, port, remote_hosts(TS_NAME, port), remote=True)
+    headers = ("Host", TS_NAME), ("X-Forwarded-Host", TS_NAME)
+    assert _handler_for_headers(handler_type, *headers)._host_ok()
+    assert not _handler_for_headers(handler_type, *headers, ("Tailscale-Funnel-Request", "?1"))._host_ok()
+
+
+def test_remote_entrance_rejects_the_localhost_alias(remote_server):
+    _, ports = remote_server
+    port = ports["remote"]
+    assert _req(port, "/login", host=f"localhost:{port}")[0] == 403
+
+
+@pytest.mark.parametrize("which", ["Host", "Origin"])
+def test_remote_entrance_rejects_duplicate_headers(remote_server, which):
+    from keiba.app.server import remote_hosts
+    app, ports = remote_server
+    port = ports["remote"]
+    handler_type = make_handler(app, port, remote_hosts(TS_NAME, port), remote=True)
+    headers = {"Host": TS_NAME, "Origin": f"https://{TS_NAME}"}
+    handler = _handler_for_headers(handler_type, *headers.items(), (which, headers[which]))
+    check = handler._host_ok if which == "Host" else handler._origin_ok
+    assert not check()
+
+
+@pytest.mark.parametrize("origin", [None, "null", "https://localhost", "backend", "explicit-port"])
+def test_remote_post_requires_the_browser_origin(remote_server, monkeypatch, origin):
+    app, ports = remote_server
+    port = ports["remote"]
+    if origin == "backend":
+        origin = f"https://127.0.0.1:{port}"
+    elif origin == "explicit-port":
+        origin = f"https://{TS_NAME}:443"
+    check_passphrase = Mock(return_value="locked")
+    monkeypatch.setattr(app, "try_login", check_passphrase)
+    assert _req(port, "/login", {}, host=TS_NAME, origin=origin)[0] == 403
+    check_passphrase.assert_not_called()
+
+
+@pytest.mark.parametrize("remote_server", [True], indirect=True)
+def test_lan_and_remote_issue_distinct_session_cookies(remote_server):
+    _, ports = remote_server
+    data = {"passphrase": "kusamochi-2026"}
+    lan_code, _, lan_headers = _req(ports["mac"], "/login", data)
+    remote_code, _, remote_headers = _req(ports["remote"], "/login", data, host=TS_NAME, origin=f"https://{TS_NAME}")
+    assert lan_code == remote_code == 303
+    (lan_session,) = SimpleCookie(lan_headers["Set-Cookie"]).values()
+    (remote_session,) = SimpleCookie(remote_headers["Set-Cookie"]).values()
+    assert lan_session.key == "auth" and not lan_session["secure"]
+    assert remote_session.value != lan_session.value
+    assert remote_session.key.startswith("__Host-")
+    assert remote_session["secure"] and remote_session["httponly"] and not remote_session["domain"]
+    assert remote_session["samesite"] == "Strict" and remote_session["path"] == "/"
+
+
+def test_remote_session_expires_in_the_server(remote_server, monkeypatch, tmp_path):
+    from keiba.app import server as srv
+    app, ports = remote_server
+    port = ports["remote"]
+    now = 1_800_000_000
+    monkeypatch.setattr(srv, "time", SimpleNamespace(time=lambda: now))
+    data = {"passphrase": "kusamochi-2026"}
+    code, _, headers = _req(port, "/login", data, host=TS_NAME, origin=f"https://{TS_NAME}")
+    assert code == 303
+    (session,) = SimpleCookie(headers["Set-Cookie"]).values()
+    age = 30 * 24 * 60 * 60
+    assert session["max-age"] == str(age)
+
+    def session_is_valid(candidate):
+        handler = make_handler(candidate, port, srv.remote_hosts(TS_NAME, port), remote=True)
+        return _handler_for_headers(handler, ("Cookie", session.OutputString(attrs=[])))._authed()
+
+    now += age - 1
+    assert session_is_valid(app)
+    for passphrase, expected in [(data["passphrase"], True), ("different-test-passphrase", False)]:
+        restarted = App(app.paths, tmp_path / "restart.sqlite", passphrase=passphrase, remote_name=TS_NAME)
+        try:
+            assert session_is_valid(restarted) is expected
+        finally:
+            restarted.store.close()
+    now += 1
+    assert not session_is_valid(app)
+
+
 def test_remote_login_cookie_and_origin(remote_server):
     app, ports = remote_server
     rp = ports["remote"]
@@ -547,6 +660,7 @@ def test_remote_login_cookie_and_origin(remote_server):
     data = {"token": app.token, "rk": RK, "kind": "skip", "m": "ml_lgbm", "tp": "15m"}
     for origin in (f"http://{TS_NAME}", "https://evil.example", f"http://127.0.0.1:{ports['mac']}"):
         assert _req_cookie(rp, "/buy", data, TS_NAME, origin, cookie) == 403, origin   # よそのページからの送信は断る
+    assert _req_cookie(rp, "/buy", {**data, "token": "wrong"}, TS_NAME, f"https://{TS_NAME}", cookie) == 403
     assert app.store.entries() == []
     assert _req_cookie(rp, "/buy", data, TS_NAME, f"https://{TS_NAME}", cookie) == 303
     assert len(app.store.entries()) == 1 and app.store.entries()[0]["kind"] == "skip"
@@ -561,6 +675,29 @@ def test_remote_login_lock_counts_the_whole_entrance(remote_server):
         assert _req(rp, "/login", {"passphrase": "nope"}, host=host, origin=f"https://{TS_NAME}")[0] == 401
     assert _req(rp, "/login", {"passphrase": "kusamochi-2026"}, host=TS_NAME, origin=f"https://{TS_NAME}")[0] == 429
     assert _req(ports["mac"], "/races")[0] == 200   # このMacの入口は止めない
+
+
+def test_concurrent_remote_attempts_share_one_limit(remote_server, monkeypatch):
+    from keiba.app import server as srv
+    app, ports = remote_server
+    port = ports["remote"]
+    handler_type = make_handler(app, port, srv.remote_hosts(TS_NAME, port), remote=True)
+    now = 1_800_000_000
+    monkeypatch.setattr(srv, "time", SimpleNamespace(time=lambda: now))
+
+    def attempt(index):
+        addr = f"192.0.2.{index}"
+        handler = _handler_for_headers(handler_type, ("X-Forwarded-For", addr))
+        handler.client_address = (addr, 0)
+        return app.try_login(handler._login_key(), "wrong-test-passphrase")
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        results = list(pool.map(attempt, range(1, 13)))
+    assert results.count("ng") == srv.LOGIN_LIMIT
+    assert results.count("locked") == 12 - srv.LOGIN_LIMIT
+    assert app.try_login("192.0.2.1", app.passphrase) == "ok"
+    now += srv.LOGIN_LOCK_SEC
+    assert app.try_login(srv.REMOTE_LOGIN_KEY, app.passphrase) == "ok"
 
 
 def test_remote_setup_is_checked_before_listening(live_paths, monkeypatch):
@@ -586,10 +723,50 @@ def test_remote_setup_is_checked_before_listening(live_paths, monkeypatch):
         srv.serve(live_paths, 8765, remote_port=8766, remote_name=TS_NAME)
 
 
+@pytest.mark.parametrize("busy_port", [8765, 8766])
+def test_bind_failure_closes_storage_and_any_bound_entrance(live_paths, tmp_path, monkeypatch, busy_port):
+    from keiba.app import server as srv
+    local_address = ("0.0.0.0", 8765)
+    remote_address = ("127.0.0.1", 8766)
+    attempted = []
+    local = Mock()
+    closed = []
+    real_close = Store.close
+
+    def bind(address, handler):
+        attempted.append(address)
+        if address[1] == busy_port:
+            raise OSError("test port busy")
+        return local
+
+    def close(store):
+        closed.append(store.path)
+        real_close(store)
+
+    monkeypatch.setattr(srv, "ThreadingHTTPServer", bind)
+    monkeypatch.setattr(srv, "read_passphrase", lambda root: "kusamochi-2026")
+    monkeypatch.setattr(srv, "lan_address", lambda: "192.0.2.5")
+    monkeypatch.setattr(Store, "close", close)
+    store_path = tmp_path / "p.sqlite"
+    with pytest.raises(SystemExit, match=str(busy_port)):
+        srv.serve(live_paths, store_path=store_path, lan=True, remote_port=8766, remote_name=TS_NAME)
+    assert closed == [store_path]
+    assert attempted == ([local_address] if busy_port == 8765 else [local_address, remote_address])
+    assert local.server_close.call_count == (busy_port == 8766)
+    local.serve_forever.assert_not_called()
+
+
 def test_where_text_tells_how_it_is_reached():
     assert "このMacの中だけ" in pages.where_text({})
     assert "Tailscale" in pages.where_text({"tailnet": True}) and "公開していない" in pages.where_text({"tailnet": True})
-    assert "同じWi-Fi" in pages.where_text({"lan": True, "tailnet": True})
+    both = pages.where_text({"lan": True, "tailnet": True})
+    assert "同じWi-Fi" in both and "Tailscale" in both
+
+
+def test_remote_login_page_describes_tailscale(remote_server):
+    _, ports = remote_server
+    code, body, _ = _req(ports["remote"], "/login", host=TS_NAME)
+    assert code == 200 and "Tailscale" in body
 
 
 def test_notify_loop_sends_once(live_paths, tmp_path, monkeypatch):
@@ -1034,7 +1211,7 @@ def test_two_weeks_reads_archived_snapshots(live_paths, tmp_path, monkeypatch):
     assert "東京5R" in out.replace(" ", "") and "東京6R" not in out.replace(" ", "")      # 2週間の表示は14日で区切る
 
 
-def _autostart(tmp_path, *args, stop="ok", start="ok", loaded=True):
+def _autostart(tmp_path, *args, stop="ok", start="ok", loaded=True, remote_code="401"):
     import subprocess
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
@@ -1047,6 +1224,13 @@ bootstrap) {"exit 0" if start == "ok" else 'echo "fake bootstrap failed" >&2; ex
 esac
 """)
     (bindir / "launchctl").chmod(0o755)
+    (bindir / "curl").write_text(f"""#!/bin/sh
+case "$*" in
+*"/app-id") printf '%s' keiba-confirm-app ;;
+*"/races") printf '%s' '{remote_code}' ;;
+esac
+""")
+    (bindir / "curl").chmod(0o755)
     home = tmp_path / "home"
     env = {"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(home), "TMPDIR": str(tmp_path)}
     repo = Path(__file__).resolve().parents[1]
@@ -1080,6 +1264,31 @@ def test_autostart_tailscale_name_is_checked(tmp_path):
         plist.write_text("OLD")
         r = _autostart(tmp_path, "install", "--tailscale", bad, loaded=False)
         assert r.returncode == 2 and plist.read_text() == "OLD", bad   # 変な名前なら plist に触らない
+
+
+@pytest.mark.parametrize("flags", [
+    ("--lan", "--tailscale", TS_NAME),
+    ("--tailscale", TS_NAME, "--lan"),
+    ("--tailscale", f"{'a' * 64}.ts.net"),
+    ("--tailscale", ".".join(["a" * 63] * 4) + ".ts.net"),
+])
+def test_autostart_rejects_invalid_remote_settings_before_registration(tmp_path, flags):
+    plist = tmp_path / "home/Library/LaunchAgents/com.heroines.keiba-app.plist"
+    plist.parent.mkdir(parents=True)
+    plist.write_text("OLD")
+    result = _autostart(tmp_path, "install", *flags)
+    assert result.returncode == 2
+    assert plist.read_text() == "OLD"
+    assert not (tmp_path / "calls").exists()
+
+
+def test_autostart_status_fails_when_remote_login_is_unavailable(tmp_path):
+    assert _autostart(tmp_path, "install", "--tailscale", TS_NAME).returncode == 0
+    for code in ("000", "200"):
+        result = _autostart(tmp_path, "status", remote_code=code)
+        assert result.returncode == 1 and f"HTTP {code}" in result.stdout
+    result = _autostart(tmp_path, "status", remote_code="401")
+    assert result.returncode == 0 and "合言葉を求めている" in result.stdout
 
 
 # ---------------- 再検証（💚20261120-12）の反例 ----------------
