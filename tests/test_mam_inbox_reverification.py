@@ -439,3 +439,20 @@ def test_a_waiting_slot_is_revisited_when_the_inbox_file_changes(quiet_held_repl
     row = _int_rows(env.paths).get(env.key)
     assert row is not None
     assert "mam" not in row["inputs_used"] and not row["formal_probability"]
+
+
+def test_a_reply_accepted_after_the_integration_cutoff_stays_out_of_it(quiet_held_reply):
+    """2026-12-03 たかむね決定「5分前を統合の期限にする」：統合に入るのは受付期限の5分前の回までに受け付けた予想だけ。
+    その後、受付期限（締切＋10分）までに受け付けた予想は、まむの予想として残るが、確定した統合は作り直さない（みに💚20261203-1 止める5）。"""
+    env = quiet_held_reply
+    assert env.tick("14:41:00")["mam_inbox"]["pending"] == 1
+    assert env.key not in _int_rows(env.paths)
+    env.tick("14:45:01")   # 統合の確定時刻（14:45）を過ぎてもまだ保留：まむ無しで確定する
+    first = _int_rows(env.paths)[env.key]
+    assert "mam" not in first["inputs_used"] and any("統合の確定時刻" in r for r in first["reasons"])
+    env.locked = False
+    late = env.tick("14:49:59")   # 受付期限の前なので、まむの予想としては受け付ける
+    assert late["mam_inbox"]["accepted"] == 1
+    reply, = _rows_of(env.paths, "text_ai")
+    assert reply["received_at"]
+    assert _int_rows(env.paths)[env.key] == first   # 確定した統合はそのまま（まむ入りに作り直さない）

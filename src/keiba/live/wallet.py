@@ -784,7 +784,7 @@ def _mam_use(mp: dict, roster: list) -> tuple[bool, bool, str | None]:
     return True, True, None
 
 
-MAM_HOLD_MARGIN_MIN = 5   # 受付期限の5分前に入った回から、まだ保留ならまむ無しで確定する。
+MAM_HOLD_MARGIN_MIN = 5   # 受付期限の5分前に入った回から、まだ保留ならまむ無しで確定する（統合の期限＝締切＋5分。2026-12-03 たかむね決定）。
 
 
 def _mam_late(mp: dict, dl: datetime) -> bool:
