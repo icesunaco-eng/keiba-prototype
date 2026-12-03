@@ -3,6 +3,9 @@
   - ふだんは 127.0.0.1 にだけつなぐ（家のネットワークには出さない）。Host がこのMac以外なら断る
   - --lan のときだけ同じWi-Fiから開ける。合言葉（.env の KEIBA_APP_PASSPHRASE）が無いと起動しない。
     このMac以外からは合言葉を入れるまで何も見せない（5回まちがえると10分止める）
+  - --remote-port と --remote-name のときだけ、外から用の入口を 127.0.0.1 の別の番号に作る（Tailscale の serve が中継する。
+    2026-12-03 たかむね決定）。この入口は、どこから来ても（中継は 127.0.0.1 から来るので）合言葉を入れるまで何も見せない。
+    Host は --remote-name（Tailscale の名前）か 127.0.0.1 のその番号だけ受け、送信の Origin は https://その名前 だけ受ける
   - 書き込み（購入記録・メモ・設定）は POST で、起動ごとに作る合言葉（token）が合うときだけ受け付ける
   - 予想の台帳は読取専用。書き込むのは data/app/purchases.sqlite（追記専用）だけ
 """
@@ -12,6 +15,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import socket
 import sqlite3
@@ -19,6 +23,7 @@ import subprocess
 import threading
 import time
 import traceback
+from contextlib import ExitStack
 from pathlib import Path
 from http import HTTPStatus
 from http.cookies import SimpleCookie
@@ -33,6 +38,10 @@ HOST = "127.0.0.1"
 MAX_BODY = 64 * 1024
 MIN_PASSPHRASE = 10
 LOGIN_LIMIT, LOGIN_LOCK_SEC = 5, 600
+LOGIN_COOKIE_AGE = 30 * 24 * 60 * 60
+REMOTE_AUTH_COOKIE = "__Host-keiba-app-auth"
+REMOTE_LOGIN_KEY = "remote"   # 外から用の入口は中継で全部 127.0.0.1 から来るので、合言葉の失敗回数は入口全体で数える
+_DNS_NAME = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 
 
 def read_passphrase(repo_root: Path) -> str:
@@ -44,6 +53,14 @@ def read_passphrase(repo_root: Path) -> str:
             if line.strip().startswith("KEIBA_APP_PASSPHRASE="):
                 v = line.split("=", 1)[1].strip().strip('"').strip("'")
     return v
+
+
+def remote_hosts(name: str, port: int) -> list[str]:
+    """外から用の入口で受ける Host：Tailscale の名前（443 は番号を付けない形も）と、中継が書き換えた場合の 127.0.0.1 の番号。"""
+    name = (name or "").strip().lower().rstrip(".")
+    if not _DNS_NAME.fullmatch(name):
+        raise ValueError(f"--remote-name は Tailscale の名前（例：mac.tailXXXX.ts.net）で書いてね：{name!r}")
+    return [name, f"{name}:443", f"127.0.0.1:{port}"]
 
 
 def lan_address() -> str | None:
@@ -61,19 +78,35 @@ CMP_CACHE_PAIRS = 20   # 覚えておく新旧比較の組の数
 
 
 class App:
-    def __init__(self, paths, store_path=None, default_mode="live", passphrase: str | None = None):
+    def __init__(self, paths, store_path=None, default_mode="live", passphrase: str | None = None,
+                 *, lan: bool | None = None, remote_name: str | None = None):
         self.paths = paths
         self.default_mode = default_mode if default_mode in MODES else "live"
         self.cache = Cache(paths)
         self.store = Store(store_path or paths.data_dir / "app" / "purchases.sqlite", protect=(paths.ledger_path,))
         self.token = secrets.token_urlsafe(24)
-        self.lan = bool(passphrase)
+        self.lan = bool(passphrase) if lan is None else (lan and bool(passphrase))   # 同じWi-Fiから開けるか（--lan）
+        self.remote_name = remote_name   # 外から用の入口（Tailscale）の名前。無ければ None
         self.passphrase = passphrase or ""
-        # 合言葉が変わると古いログインは無効になる（再起動しても同じ値）
-        self.auth_value = hmac.new(self.passphrase.encode(), b"keiba-app-login-v1", hashlib.sha256).hexdigest() if passphrase else ""
+        # 同じWi-Fiのログイン用。既存のクッキーを引き続き受ける。
+        self.auth_value = hmac.new(self.passphrase.encode(), b"keiba-app-login-v1", hashlib.sha256).hexdigest() if self.lan else ""
         self.failures: dict[str, list[float]] = {}
         self._fail_lock = threading.Lock()   # 合言葉の失敗回数は、同時のログインでも取りこぼさない
         self._cmp_cache: dict = {}
+
+    def _sign_remote_expiry(self, expires: str) -> str:
+        message = f"keiba-app-remote-login-v1:{self.remote_name}:{expires}".encode()
+        return hmac.new(self.passphrase.encode(), message, hashlib.sha256).hexdigest()
+
+    def new_remote_session(self) -> str:
+        expires = str(int(time.time()) + LOGIN_COOKIE_AGE)
+        return f"{expires}.{self._sign_remote_expiry(expires)}"
+
+    def accepts_remote_session(self, value: str) -> bool:
+        expires, _, signature = value.partition(".")
+        if len(expires) > 12 or not expires.isascii() or not expires.isdecimal() or not signature.isascii():
+            return False
+        return time.time() < int(expires) and hmac.compare_digest(signature, self._sign_remote_expiry(expires))
 
     def compare(self, va: str, vb: str) -> dict:
         from .data import version_compare
@@ -154,8 +187,14 @@ GET_ROUTES = {
 }
 
 
-def make_handler(app: App, port: int, extra_hosts=()):
-    allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}", *extra_hosts}
+def make_handler(app: App, port: int, extra_hosts=(), *, remote: bool = False):
+    """remote：外から用の入口（Tailscale の中継）。どこから来ても合言葉が要り、Host は extra_hosts だけ受ける。"""
+    if remote and not app.passphrase:
+        raise ValueError("外から用の入口には合言葉が要る")
+    if remote and not app.remote_name:
+        raise ValueError("外から用の入口には Tailscale の名前が要る")
+    allowed_hosts = set(extra_hosts) if remote else {f"127.0.0.1:{port}", f"localhost:{port}", *extra_hosts}
+    login_ok = remote or app.lan
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "keiba-app"
@@ -174,24 +213,40 @@ def make_handler(app: App, port: int, extra_hosts=()):
                     "theme": c.get("theme") if c.get("theme") in ("auto", "light", "dark") else "auto",
                     "size": c.get("size") if c.get("size") in ("normal", "large") else "normal",
                     "refresh": c.get("refresh") if c.get("refresh") in ("on", "off") else "on",
-                    "token": app.token, "lan": app.lan}
+                    "token": app.token, "lan": app.lan, "tailnet": bool(app.remote_name), "remote": remote}
 
         def _host_ok(self) -> bool:
-            return self.headers.get("Host", "") in allowed_hosts
+            if "Tailscale-Funnel-Request" in self.headers:
+                return False
+            # Serve の中継先を間違えても、このMacからの直接の通信として受け付けない。
+            if not remote and "X-Forwarded-Host" in self.headers:
+                return False
+            hosts = self.headers.get_all("Host", [])
+            return len(hosts) == 1 and hosts[0].lower() in allowed_hosts
 
         def _local(self) -> bool:
-            return self.client_address[0] in ("127.0.0.1", "::1")
+            # 外から用の入口は、中継（Tailscale の serve）が 127.0.0.1 からつなぐので、このMacの中とはみなさない
+            return not remote and self.client_address[0] in ("127.0.0.1", "::1")
 
         def _authed(self) -> bool:
             if self._local():
                 return True
-            if not app.lan:
+            if not login_ok:
                 return False
-            return hmac.compare_digest(self._cookies().get("auth", ""), app.auth_value)
+            cookies = self._cookies()
+            if remote:
+                return app.accepts_remote_session(cookies.get(REMOTE_AUTH_COOKIE, ""))
+            return hmac.compare_digest(cookies.get("auth", "").encode(), app.auth_value.encode())
 
         def _origin_ok(self) -> bool:
+            if remote:
+                origins = self.headers.get_all("Origin", [])
+                return len(origins) == 1 and origins[0].lower() == f"https://{app.remote_name}"
             origin = self.headers.get("Origin")
-            return not origin or origin.split("://", 1)[-1] in allowed_hosts
+            return not origin or origin.lower().partition("://")[2] in allowed_hosts
+
+        def _login_key(self) -> str:
+            return REMOTE_LOGIN_KEY if remote else self.client_address[0]
 
         def _send(self, status: int, body: str, ctype: str = "text/html; charset=utf-8", headers: dict | None = None):
             data = body.encode("utf-8")
@@ -227,7 +282,7 @@ def make_handler(app: App, port: int, extra_hosts=()):
             q = {k: v[-1] for k, v in parse_qs(u.query).items()}
             ctx = self._ctx()
             if not self._authed():
-                if not app.lan:
+                if not login_ok:
                     return self._deny()
                 return self._send(200 if u.path == "/login" else 401, pages.login_page(ctx))
             try:
@@ -280,7 +335,7 @@ def make_handler(app: App, port: int, extra_hosts=()):
             if urlparse(self.path).path == "/login":
                 return self._post_login(one)
             if not self._authed():
-                return self._deny() if not app.lan else self._redirect("/login")
+                return self._deny() if not login_ok else self._redirect("/login")
             if not secrets.compare_digest(one.get("token", ""), app.token):
                 return self._deny("画面が古いみたい。ページを開き直してから、もう一度送ってね")
             ctx = self._ctx()
@@ -326,14 +381,18 @@ def make_handler(app: App, port: int, extra_hosts=()):
 
         def _post_login(self, one):
             ctx = self._ctx()
-            if not app.lan:
+            if not login_ok:
                 return self._redirect("/races")
-            ip = self.client_address[0]
-            result = app.try_login(ip, one.get("passphrase", ""))
+            result = app.try_login(self._login_key(), one.get("passphrase", ""))
             if result == "locked":
                 return self._send(429, pages.login_page(ctx, "まちがいが続いたので、10分待ってからもう一度ね"))
             if result == "ok":
-                return self._redirect("/races", [f"auth={app.auth_value}; Path=/; Max-Age=2592000; SameSite=Strict; HttpOnly"])
+                attrs = f"Path=/; Max-Age={LOGIN_COOKIE_AGE}; SameSite=Strict; HttpOnly"
+                if remote:
+                    cookie = f"{REMOTE_AUTH_COOKIE}={app.new_remote_session()}; {attrs}; Secure"
+                else:
+                    cookie = f"auth={app.auth_value}; {attrs}"
+                return self._redirect("/races", [cookie])
             time.sleep(0.5)
             return self._send(401, pages.login_page(ctx, "合言葉がちがうよ"))
 
@@ -436,39 +495,67 @@ def notify_loop(app: App, stop: threading.Event, interval: int = 60, lead_min: i
         stop.wait(interval)
 
 
+def _listen(host: str, port: int, handler) -> ThreadingHTTPServer:
+    try:
+        return ThreadingHTTPServer((host, port), handler)
+    except OSError as exc:
+        raise SystemExit(f"確認アプリの入口 {host}:{port} を開けなかったよ（{exc}）") from None
+
+
 def serve(paths, port: int = 8765, open_browser: bool = False, store_path=None, default_mode: str = "live",
-          lan: bool = False, notify: bool = False):
+          lan: bool = False, notify: bool = False, remote_port: int | None = None, remote_name: str | None = None):
     passphrase = None
     extra_hosts: list[str] = []
     host = HOST
-    if lan:
+    r_hosts: list[str] = []
+    if (remote_port is None) != (remote_name is None):
+        raise SystemExit("外から開くには --remote-port と --remote-name の両方が要るよ")
+    if remote_port is not None:
+        if remote_port == port or not 1024 <= remote_port <= 65535:
+            raise SystemExit(f"--remote-port は {port} 以外の 1024〜65535 の番号にしてね")
+        try:
+            r_hosts = remote_hosts(remote_name, remote_port)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        remote_name = r_hosts[0]
+    if lan or remote_port is not None:
         passphrase = read_passphrase(Path(__file__).resolve().parents[3])
         if len(passphrase) < MIN_PASSPHRASE:
-            raise SystemExit(f"--lan には合言葉が要るよ：~/keiba-prototype/.env に KEIBA_APP_PASSPHRASE=（{MIN_PASSPHRASE}文字以上）を書いてね")
+            raise SystemExit(f"--lan・外から開くには合言葉が要るよ：~/keiba-prototype/.env に KEIBA_APP_PASSPHRASE=（{MIN_PASSPHRASE}文字以上）を書いてね")
+    if lan:
         ip = lan_address()
         extra_hosts = [f"{x}:{port}" for x in (ip, f"{socket.gethostname().split('.')[0]}.local") if x]
         host = "0.0.0.0"
-    app = App(paths, store_path, default_mode, passphrase)
-    httpd = ThreadingHTTPServer((host, port), make_handler(app, port, extra_hosts))
-    addr = f"http://127.0.0.1:{port}/"
-    print(f"確認アプリ：{addr}（止めるときは Ctrl+C）")
-    if lan:
-        print("同じWi-FiのiPhoneから：" + "、".join(f"http://{x}/" for x in extra_hosts) + "（合言葉が要る）")
-    else:
-        print("このMacの中だけ（家のネットワークには出していない）")
-    print(f"購入記録の保存先：{app.store.path}")
-    stop = threading.Event()
-    if notify:
-        threading.Thread(target=notify_loop, args=(app, stop), daemon=True).start()
-        print("通知：自信度Aのレースと、買い目に取消馬が残るレースを、発走20分前からMacに出すよ")
-    if open_browser:
-        import webbrowser
-        webbrowser.open(addr)
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        stop.set()
-        httpd.server_close()
-        app.store.close()
+    app = App(paths, store_path, default_mode, passphrase, lan=lan, remote_name=remote_name)
+    with ExitStack() as cleanup:
+        cleanup.callback(app.store.close)
+        httpd = _listen(host, port, make_handler(app, port, extra_hosts))
+        cleanup.callback(httpd.server_close)
+        remote_httpd = None
+        if remote_port is not None:
+            remote_httpd = _listen(HOST, remote_port, make_handler(app, remote_port, r_hosts, remote=True))
+            cleanup.callback(remote_httpd.server_close)
+        addr = f"http://127.0.0.1:{port}/"
+        print(f"確認アプリ：{addr}（止めるときは Ctrl+C）")
+        if lan:
+            print("同じWi-FiのiPhoneから：" + "、".join(f"http://{x}/" for x in extra_hosts) + "（合言葉が要る）")
+        elif remote_httpd is None:
+            print("このMacの中だけ（家のネットワークには出していない）")
+        if remote_httpd is not None:
+            print(f"外から（Tailscale でつないだ自分の端末から）：https://{remote_name}/（合言葉が要る。"
+                  f"中継の入口は http://127.0.0.1:{remote_port}/。Mac で `tailscale serve --bg http://127.0.0.1:{remote_port}` が要る）")
+            threading.Thread(target=remote_httpd.serve_forever, daemon=True).start()
+            cleanup.callback(remote_httpd.shutdown)
+        print(f"購入記録の保存先：{app.store.path}")
+        stop = threading.Event()
+        cleanup.callback(stop.set)
+        if notify:
+            threading.Thread(target=notify_loop, args=(app, stop), daemon=True).start()
+            print("通知：自信度Aのレースと、買い目に取消馬が残るレースを、発走20分前からMacに出すよ")
+        if open_browser:
+            import webbrowser
+            webbrowser.open(addr)
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass

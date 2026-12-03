@@ -15,7 +15,7 @@
   keiba mam import [file] まむの予想を検証して台帳に入れる。file を省くと data/mam/inbox/ の新しい中身を読む
                           時刻は3つ：予想の作成（generated_at）は締切まで／取り込みは締切＋10分まで（取り込んだ時刻）／
                           統合（市場＋学習＋まむ）に入るのは締切までに inbox に置いた予想だけ（置いた時刻＝ファイルの更新・改名の遅い方）
-  keiba app [--port 8765] [--open] [--notify] [--lan]  確認アプリ（予想を見る・購入を記録する。ふだんはこのMacの中だけ）
+  keiba app [--port 8765] [--open] [--notify] [--lan] [--remote-port 8766 --remote-name 名前.ts.net]  確認アプリ（予想を見る・購入を記録する。ふだんはこのMacの中だけ）
   keiba all        上を順に全部
 """
 from __future__ import annotations
@@ -375,11 +375,15 @@ def main(argv=None):
     p.add_argument("--mode", choices=["live", "check"], default="live", help="最初に見るデータ（check＝検証データ。画面の確認用）")
     p.add_argument("--notify", action="store_true", help="自信度Aと、買い目に取消馬が残るレースを発走20分前からMacに通知")
     p.add_argument("--lan", action="store_true", help="同じWi-FiのiPhoneから開けるようにする（.env の KEIBA_APP_PASSPHRASE が要る）")
+    p.add_argument("--remote-port", type=int, default=None,
+                   help="外から用の入口の番号（127.0.0.1 だけ。Tailscale の serve で中継する。合言葉が要る。例 8766）")
+    p.add_argument("--remote-name", default=None, help="外から開く Tailscale の名前（例 mac.tailXXXX.ts.net）")
     args = ap.parse_args(argv)
     paths = load_paths(args.paths)
     if args.cmd == "app":
         from .app.server import serve
-        serve(paths, args.port, args.open, args.store, args.mode, args.lan, args.notify)
+        serve(paths, args.port, args.open, args.store, args.mode, args.lan, args.notify,
+              remote_port=args.remote_port, remote_name=args.remote_name)
         return 0
     if args.cmd == "all":
         for f in (cmd_ingest, cmd_features, cmd_evaluate, cmd_report, cmd_verify):

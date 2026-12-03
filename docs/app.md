@@ -1,7 +1,7 @@
 # 確認アプリ
 
 予想・買い目・結果を iPhone 幅の画面で見て、実際に買った分を記録するためのアプリ。
-**ふだんはこのMacの中だけで動く**（127.0.0.1 にだけつなぐ）。同じWi-FiのiPhoneから開くのは `--lan` を付けたときだけ（合言葉つき）。
+**ふだんはこのMacの中だけで動く**（127.0.0.1 にだけつなぐ）。同じWi-FiのiPhoneから開くのは `--lan` を付けたときだけ（合言葉つき）。外出先のスマホから開くのは、Tailscale でつないだ自分の端末からだけ（`--remote-port`・`--remote-name`。合言葉つき。インターネットには公開しない）。
 
 ## 動かす
 
@@ -65,6 +65,8 @@
 ## 守り
 
 - Host がこのMac（127.0.0.1／localhost）以外なら断る（`--lan` のときは、このMacのWi-Fiの住所と「名前.local」も受ける）
+- 外から用の入口（`--remote-port`）は、このMacの入口とは別の番号で 127.0.0.1 にだけつなぐ。Host は `--remote-name` の名前（と 127.0.0.1 のその番号）だけ受け、送信の Origin は `https://その名前` だけ受ける。中継は 127.0.0.1 から来るので、この入口ではどこから来ても合言葉が要る（このMacの中とはみなさない）。合言葉の失敗は入口全体で数える
+- Tailscale の中継先は外から用の 8766 を使う。Mac 用の 8765 は Serve からの中継を断る。Funnel と分かる通信は両方の入口で断る
 - 書き込み（POST）は、起動ごとに作る合言葉が合い、よそのページからの送信でないときだけ受け付ける
 - JavaScript は使わない。外部のファイル（フォント・CDN）も読み込まない
 
@@ -73,9 +75,25 @@
 1. `~/keiba-prototype/.env`（git には上げない）に `KEIBA_APP_PASSPHRASE=10文字以上の合言葉` を書く
 2. `sh tools/app/autostart.sh install --lan`（自動起動で）または `bin/keiba app --lan --notify` で起動。表示された `http://…:8765/` を iPhone の Safari で開く
 3. このMac以外からは、合言葉を入れるまで何も見せない。5回まちがえると10分止める。合言葉を変えると、前のログインは使えなくなる
-- 通信は暗号化していない（家のWi-Fiの中だけで使う前提）。外出先から見るのは Cloudflare の段で別に決める
+- 通信は暗号化していない（家のWi-Fiの中だけで使う前提）。外出先から見るのは下の Tailscale で
 - 初回は macOS が「受け入れますか」と聞くことがある
+
+## 外出先のスマホから見る（Tailscale・合言葉つき。2026-12-03 たかむね決定）
+
+自分の Mac と iPhone だけをつなぐ Tailscale の道を使う。インターネットには公開しない（Funnel は使わない）。
+
+1. たかむね：Tailscale のアカウントを作り、Mac（公式サイトの Standalone 版か App Store 版。同じ Mac に両方は入れない）と iPhone に入れて、同じアカウントでログインする
+2. たかむね：Tailscale の管理画面の DNS のページで MagicDNS と HTTPS Certificates を有効にする（証明書を作ると、Mac の名前と tailnet の名前が公開の証明書の記録に載る。名前に秘密を入れない）
+3. `~/keiba-prototype/.env`（git には上げない）に `KEIBA_APP_PASSPHRASE=10文字以上の合言葉` を書く（`--lan` と同じ合言葉）
+4. Mac の名前（`tailscale status` などで見える `名前.tailXXXX.ts.net`）で、`sh tools/app/autostart.sh install --tailscale 名前.tailXXXX.ts.net`。外から用の入口が `127.0.0.1:8766` にできる（このMacの入口 8765 は今までどおり）
+5. Mac で `tailscale serve --bg http://127.0.0.1:8766`（HTTPS で tailnet の中だけに出す。Mac を再起動しても残る。止めるときは `tailscale serve reset`）
+6. iPhone の Tailscale をオンにして、Safari で `https://名前.tailXXXX.ts.net/` を開き、合言葉を入れる（30日おぼえる。合言葉を変えて起動し直すと前のログインは使えなくなる）
+
+- Mac が起きていて、ネットにつながっているときだけ見られる
+- 自動起動の設定では `--lan` と `--tailscale` のどちらか一つを選ぶ。登録後は `sh tools/app/autostart.sh status` で入口の応答を確かめる
+- 止めるとき：`tailscale serve reset` と `sh tools/app/autostart.sh install`（`--tailscale` なしで入れ直す）
+- Tailscale の Personal（無料）は非商用の使い方だけ（2026-12-03 に料金のページで確認）
 
 ## まだやっていないこと
 
-- Cloudflare Workers への配置（採用方針のみ。プラン枠・認証・データをクラウドに置く許可・費用は未確認で、別の承認）
+- Cloudflare Workers への配置（採用方針のみ。プラン枠・認証・データをクラウドに置く許可・費用は未確認で、別の承認）。外出先から見るのは 2026-12-03 に Tailscale に決めた
