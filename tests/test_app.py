@@ -481,6 +481,117 @@ def test_lan_login_required_from_other_devices(live_paths, tmp_path):
         httpd.server_close()
 
 
+# ---------------- 外から用の入口（Tailscale の serve の中継先。2026-12-03 たかむね決定） ----------------
+
+TS_NAME = "mac-mini.tail1234.ts.net"
+
+
+@pytest.fixture
+def remote_server(live_paths, tmp_path):
+    from keiba.app.server import remote_hosts
+    app = App(live_paths, tmp_path / "p.sqlite", passphrase="kusamochi-2026", lan=False, remote_name=TS_NAME)
+    servers, ports = [], {}
+    for kind in ("mac", "remote"):
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), None)
+        port = httpd.server_address[1]
+        httpd.RequestHandlerClass = (make_handler(app, port, remote_hosts(TS_NAME, port), remote=True)
+                                     if kind == "remote" else make_handler(app, port))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        servers.append(httpd)
+        ports[kind] = port
+    yield app, ports
+    for httpd in servers:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def _req_cookie(port, path, data, host, origin, cookie):
+    headers = {"Host": host, "Origin": origin, "Cookie": cookie}
+    body = urllib.parse.urlencode(data, doseq=True).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body, headers=headers)
+    try:
+        r = urllib.request.build_opener(NoRedirect).open(req)
+        return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+def test_remote_entrance_needs_passphrase_even_from_this_mac(remote_server):
+    """中継（Tailscale の serve）は 127.0.0.1 からつなぐ。外から用の入口は、本物の 127.0.0.1 から来ても合言葉が要る。"""
+    app, ports = remote_server
+    rp, mp = ports["remote"], ports["mac"]
+    for host in (TS_NAME, f"{TS_NAME}:443", f"127.0.0.1:{rp}", "MAC-MINI.tail1234.ts.net"):
+        code, body, _ = _req(rp, "/races", host=host)
+        assert code == 401 and "合言葉" in body and "レース</h1>" not in body, host
+    for host in ("evil.example", f"127.0.0.1:{mp}", f"{TS_NAME}.evil.example", f"x{TS_NAME}"):
+        assert _req(rp, "/races", host=host)[0] == 403, host       # 知らない名前・このMacの入口の名前は断る
+    code, _, headers = _req(rp, "/buy", {"token": app.token, "rk": RK, "kind": "skip"}, host=TS_NAME, origin=f"https://{TS_NAME}")
+    assert code == 303 and headers["Location"] == "/login" and app.store.entries() == []   # 合言葉の前は書かない
+    code, body, _ = _req(mp, "/races")
+    assert code == 200 and "レース</h1>" in body                     # このMacの入口は今までどおり合言葉なし
+    assert _req(mp, "/races", host=TS_NAME)[0] == 403                  # このMacの入口は Tailscale の名前を受けない
+
+
+def test_remote_login_cookie_and_origin(remote_server):
+    app, ports = remote_server
+    rp = ports["remote"]
+    assert _req(rp, "/login", {"passphrase": "kusamochi-2026"}, host=TS_NAME, origin="https://evil.example")[0] == 403
+    assert _req(rp, "/login", {"passphrase": "kusamochi-2026"}, host=TS_NAME, origin=f"http://{TS_NAME}")[0] == 403
+    code, _, headers = _req(rp, "/login", {"passphrase": "kusamochi-2026"}, host=TS_NAME, origin=f"https://{TS_NAME}")
+    cookie_line = headers["Set-Cookie"]
+    assert code == 303 and "auth=" in cookie_line and "HttpOnly" in cookie_line and "Secure" in cookie_line
+    cookie = cookie_line.split(";")[0]
+    req = urllib.request.Request(f"http://127.0.0.1:{rp}/races", headers={"Host": TS_NAME, "Cookie": cookie})
+    r = urllib.request.urlopen(req)
+    assert r.status == 200 and "Tailscale" in _req(ports["mac"], "/about")[1] + _req(ports["mac"], "/settings")[1]
+    data = {"token": app.token, "rk": RK, "kind": "skip", "m": "ml_lgbm", "tp": "15m"}
+    for origin in (f"http://{TS_NAME}", "https://evil.example", f"http://127.0.0.1:{ports['mac']}"):
+        assert _req_cookie(rp, "/buy", data, TS_NAME, origin, cookie) == 403, origin   # よそのページからの送信は断る
+    assert app.store.entries() == []
+    assert _req_cookie(rp, "/buy", data, TS_NAME, f"https://{TS_NAME}", cookie) == 303
+    assert len(app.store.entries()) == 1 and app.store.entries()[0]["kind"] == "skip"
+    assert _req_cookie(rp, "/buy", data, TS_NAME, f"https://{TS_NAME}", "auth=wrong") == 303   # 違う印はログインへ
+    assert len(app.store.entries()) == 1
+
+
+def test_remote_login_lock_counts_the_whole_entrance(remote_server):
+    app, ports = remote_server
+    rp = ports["remote"]
+    for host in (TS_NAME, f"127.0.0.1:{rp}", TS_NAME, f"{TS_NAME}:443", TS_NAME):   # 名前を変えても同じ入口として数える
+        assert _req(rp, "/login", {"passphrase": "nope"}, host=host, origin=f"https://{TS_NAME}")[0] == 401
+    assert _req(rp, "/login", {"passphrase": "kusamochi-2026"}, host=TS_NAME, origin=f"https://{TS_NAME}")[0] == 429
+    assert _req(ports["mac"], "/races")[0] == 200   # このMacの入口は止めない
+
+
+def test_remote_setup_is_checked_before_listening(live_paths, monkeypatch):
+    from keiba.app import server as srv
+    with pytest.raises(ValueError):
+        srv.remote_hosts("bad name; rm -rf ~", 8766)
+    with pytest.raises(ValueError):
+        srv.remote_hosts("localhost", 8766)                       # 点の無い名前は受けない
+    assert srv.remote_hosts("Mac.Tail1.TS.NET.", 8766)[:2] == ["mac.tail1.ts.net", "mac.tail1.ts.net:443"]
+    with pytest.raises(ValueError):
+        make_handler(App(live_paths, None), 8766, ["x.ts.net"], remote=True)   # 合言葉が無ければ外から用の入口は作らない
+
+    def no_listen(*a, **k):
+        raise AssertionError("検査の前につながない")
+    monkeypatch.setattr(srv, "ThreadingHTTPServer", no_listen)
+    monkeypatch.setattr(srv, "read_passphrase", lambda root: "kusamochi-2026")
+    for kw in ({"remote_port": 8766}, {"remote_name": TS_NAME}, {"remote_port": 8765, "remote_name": TS_NAME},
+               {"remote_port": 80, "remote_name": TS_NAME}, {"remote_port": 8766, "remote_name": "bad name"}):
+        with pytest.raises(SystemExit):
+            srv.serve(live_paths, 8765, **kw)
+    monkeypatch.setattr(srv, "read_passphrase", lambda root: "short")
+    with pytest.raises(SystemExit, match="合言葉"):
+        srv.serve(live_paths, 8765, remote_port=8766, remote_name=TS_NAME)
+
+
+def test_where_text_tells_how_it_is_reached():
+    assert "このMacの中だけ" in pages.where_text({})
+    assert "Tailscale" in pages.where_text({"tailnet": True}) and "公開していない" in pages.where_text({"tailnet": True})
+    assert "同じWi-Fi" in pages.where_text({"lan": True, "tailnet": True})
+
+
 def test_notify_loop_sends_once(live_paths, tmp_path, monkeypatch):
     app = App(live_paths, tmp_path / "p.sqlite")
     post = checks.post_datetime(app.cache.get("live").races[RK])
@@ -957,6 +1068,18 @@ def test_failed_reinstall_keeps_current_plist(tmp_path):
     first.mkdir()
     r = _autostart(first, "install", loaded=False)                    # 初めて：LaunchAgents のフォルダも無い
     assert r.returncode == 0 and (first / "home/Library/LaunchAgents/com.heroines.keiba-app.plist").exists()
+
+
+def test_autostart_tailscale_name_is_checked(tmp_path):
+    plist = tmp_path / "home/Library/LaunchAgents/com.heroines.keiba-app.plist"
+    r = _autostart(tmp_path, "install", "--tailscale", "mac-mini.tail1234.ts.net", loaded=False)
+    assert r.returncode == 0, r.stderr
+    text = plist.read_text()
+    assert "--remote-port 8766 --remote-name mac-mini.tail1234.ts.net --port 8765" in text and "--lan" not in text
+    for bad in ("", "nodot", "a.ts.net; rm -rf ~", "a.ts.net\n$(touch x)", "A.TS.NET", "-a.ts.net", "a..ts.net", "a.ts.net."):
+        plist.write_text("OLD")
+        r = _autostart(tmp_path, "install", "--tailscale", bad, loaded=False)
+        assert r.returncode == 2 and plist.read_text() == "OLD", bad   # 変な名前なら plist に触らない
 
 
 # ---------------- 再検証（💚20261120-12）の反例 ----------------

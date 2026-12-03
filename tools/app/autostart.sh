@@ -2,6 +2,8 @@
 # Macにログインしたら確認アプリを自動で起動する（launchd）。127.0.0.1 だけ・通知あり。
 #   sh tools/app/autostart.sh install    入れる（すぐ起動もする）
 #   sh tools/app/autostart.sh install --lan  同じWi-FiのiPhoneからも開ける（.env の KEIBA_APP_PASSPHRASE が要る）
+#   sh tools/app/autostart.sh install --tailscale 名前.ts.net  Tailscale でつないだ自分の端末からも開ける
+#       （外から用の入口 127.0.0.1:8766。.env の KEIBA_APP_PASSPHRASE と、`tailscale serve --bg http://127.0.0.1:8766` が要る）
 #   sh tools/app/autostart.sh uninstall  外す（plist はゴミ箱へ）
 #   sh tools/app/autostart.sh status     動いているか
 set -e
@@ -11,6 +13,20 @@ PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$REPO/data/app/app.log"
 LAN=""
 [ "$2" = "--lan" ] && LAN=" --lan"
+REMOTE_PORT=8766
+if [ "$2" = "--tailscale" ]; then
+  # 名前は plist（シェルの一行）に入るので、英小文字・数字・ハイフン・点だけ受ける（改行なども、文字列全体で断る）
+  case "${3:-}" in
+    ""|*[!a-z0-9.-]*|.*|*.|-*|*-|*..*|*.-*|*-.*) TS_OK= ;;
+    *.*) TS_OK=1 ;;
+    *) TS_OK= ;;
+  esac
+  if [ -z "$TS_OK" ]; then
+    echo "--tailscale の後に Tailscale の名前（例：mac.tailXXXX.ts.net）を書いてね" >&2
+    exit 2
+  fi
+  LAN=" --remote-port ${REMOTE_PORT} --remote-name $3"
+fi
 # 登録の状態：loaded（入っている）／absent（入っていない）／unknown（調べられなかった）
 job_state() {
   if OUT=$(launchctl print "gui/$(id -u)/$LABEL" 2>&1); then echo loaded; return; fi
@@ -111,6 +127,14 @@ status)
       echo "応答あり：http://127.0.0.1:8765/"
     else
       echo "まだ応答が無い、または別のものが応答しているよ（ログ ${LOG}）"
+    fi
+    if grep -q -- "--remote-port" "$PLIST" 2>/dev/null; then
+      CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 -H "Host: 127.0.0.1:${REMOTE_PORT}" "http://127.0.0.1:${REMOTE_PORT}/races" 2>/dev/null || true)
+      if [ "$CODE" = 401 ]; then
+        echo "外から用の入口：http://127.0.0.1:${REMOTE_PORT}/（合言葉を求めている。Tailscale の serve の中継先）"
+      else
+        echo "外から用の入口が答えていないよ（HTTP ${CODE:-なし}。ログ ${LOG}）"
+      fi
     fi
   elif [ "$ST" = absent ]; then
     echo "入っていないよ（自動起動は未登録）"

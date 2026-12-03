@@ -219,7 +219,11 @@ def auto_refresh(ctx, src) -> bool:
 
 
 def where_text(ctx) -> str:
-    return "同じWi-FiのiPhoneからも、合言葉で開けるようにしているよ" if ctx.get("lan") else "このMacの中だけで動いていて、外には公開していないよ"
+    if ctx.get("lan"):
+        return "同じWi-FiのiPhoneからも、合言葉で開けるようにしているよ"
+    if ctx.get("tailnet"):
+        return "このMacと、Tailscale でつないだ自分の端末から（合言葉つき）開けるよ。インターネットには公開していないよ"
+    return "このMacの中だけで動いていて、外には公開していないよ"
 
 
 def seg(items, current, make) -> str:
