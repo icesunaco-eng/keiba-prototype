@@ -937,7 +937,7 @@ esac
 """)
     (bindir / "launchctl").chmod(0o755)
     home = tmp_path / "home"
-    env = {"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(home)}
+    env = {"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(home), "TMPDIR": str(tmp_path)}
     repo = Path(__file__).resolve().parents[1]
     return subprocess.run(["sh", str(repo / "tools/app/autostart.sh"), *args], env=env, capture_output=True, text=True)
 
@@ -1044,7 +1044,8 @@ def test_latest_roster_rejects_horse_only_in_old_prediction():
 def test_archived_race_reads_result_and_opens_all_pages(live_paths, tmp_path):
     from datetime import date as real_date
     from tests.test_live_wallet import result_html
-    old = (real_date.today() - timedelta(days=10)).isoformat()
+    scheduled_day = real_date.fromisoformat(RK.split("|", 1)[0])
+    old = (min(real_date.today(), scheduled_day) - timedelta(days=10)).isoformat()
     rk = f"{old}|東京|5"
     live = live_paths.data_dir / "live"
     (live / "snapshots").mkdir(exist_ok=True)

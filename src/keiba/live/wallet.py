@@ -533,7 +533,8 @@ def _unsettled_archived(paths, root: Path, state: dict) -> tuple[dict, object]:
     return {rk: archived[rk] for rk in need}, sel
 
 
-def run_live(paths, log=print, now: datetime | None = None) -> dict:
+def run_live(paths, log=print, now: datetime | None = None, *, inbox_scan_started: datetime | None = None,
+             inbox_waiting: dict | None = None) -> dict:
     root = paths.data_dir / "live"
     state = json.loads((root / "state.json").read_text()) if (root / "state.json").exists() else {"races": {}}
     archived, sel0 = _unsettled_archived(paths, root, state)   # sel0：読んだなら正式の選び方（台帳はまだ変わっていないので使い回す）
@@ -560,10 +561,24 @@ def run_live(paths, log=print, now: datetime | None = None) -> dict:
     done |= {(rk, tp, m) for rk, m, tp in sel.shown}   # 正式な版を保存ずみの時点は、版が変わっても作らない
     mam_preds = {(p["race_key"], p["time_point"]): p for p in led.predictions()
                  if p["method"] == "text_ai" and sel.is_shown(p["race_key"], p["time_point"], "text_ai", p["version"])}
+    # 届いた時刻が無い前の版の行は、台帳に記録した時刻で見る
+    recorded = {(rk, tp, v): at for rk, tp, v, at in led.conn.execute(
+        "SELECT race_key,time_point,version,created_at FROM predictions WHERE method='text_ai'")}
+    for (rk, tp), p in mam_preds.items():
+        p.setdefault("received_at", recorded.get((rk, tp, p["version"])))
     n_pred = n_set = 0
     failed: list[str] = []
     from .collector import race_started
     clock = now or prediction_clock()
+    # inbox を締切前に見始めた回は、その後に届く締切内の予想も次の見回りで確認してから確定する。
+    mam_checked_at = min(clock, inbox_scan_started) if inbox_scan_started is not None else clock
+    if inbox_waiting is None:
+        from .mam import waiting_slots
+        try:
+            inbox_waiting = waiting_slots(paths)
+        except OSError:
+            inbox_waiting = {}
+    mam_waiting = False
     for (rk, tp), inp in sorted(inputs.items()):
         if tp == "result":
             continue
@@ -623,7 +638,10 @@ def run_live(paths, log=print, now: datetime | None = None) -> dict:
         # ---- あいす統合（別枠の参考予想）----
         if tp in INT_TIME_POINTS:
             try:
-                n_pred += _integrated(led, rk, tp, inp, g, models, version, done, mam_preds, state, clock)
+                added, waiting = _integrated(led, rk, tp, inp, g, models, version, done, mam_preds, state,
+                                             mam_checked_at, pending_mam_at=inbox_waiting.get((rk, tp)), clock=clock)
+                n_pred += added
+                mam_waiting |= waiting
             except Exception as exc:
                 _failed(failed, f"{rk}|{tp} の統合", exc)
     retry_now = bool(failed)   # 予想の失敗は締切＋10分までに毎回やり直す（精算だけの失敗は間隔をあけてよい）
@@ -632,6 +650,7 @@ def run_live(paths, log=print, now: datetime | None = None) -> dict:
     led.commit()
     led.close()
     return {"predicted": n_pred, "settled": n_set, "version": version, "held": len(held), "months": sorted(months),
+            **({"mam_waiting": True} if mam_waiting else {}),
             **({"failed": failed, "retry_now": retry_now} if failed else {})}
 
 
@@ -765,10 +784,26 @@ def _mam_use(mp: dict, roster: list) -> tuple[bool, bool, str | None]:
     return True, True, None
 
 
-def _integrated(led, rk, tp, inp, g, models, version, done, mam_preds, state, now: datetime) -> int:
-    """統合の3版を記録する。入力が欠けたら黙って外さず、理由を残して未配分にする。"""
+MAM_HOLD_MARGIN_MIN = 5   # 受付期限の5分前に入った回から、まだ保留ならまむ無しで確定する（統合の期限＝締切＋5分。2026-12-03 たかむね決定）。
+
+
+def _mam_late(mp: dict, dl: datetime) -> bool:
+    """まむの予想が締切より後に届いたか。届いた時刻が読めないものは、締切後として扱う（統合に入れない側に倒す）。"""
+    try:
+        got = datetime.fromisoformat(str(mp.get("received_at")))
+    except ValueError:
+        return True
+    if got.tzinfo is None:
+        return True
+    return got > dl
+
+
+def _integrated(led, rk, tp, inp, g, models, version, done, mam_preds, state, mam_checked_at: datetime,
+                *, pending_mam_at: datetime | None = None, clock: datetime | None = None) -> tuple[int, bool]:
+    """統合を記録し、行数と、次の見回りで保留中のまむの予想を待つかを返す。"""
     from datetime import timezone
     added = 0
+    waiting = False
     r = state["races"][rk]
     dl = deadline(r["race_date"], r["post_time"], tp)
     gate = inp["gate"]
@@ -799,9 +834,20 @@ def _integrated(led, rk, tp, inp, g, models, version, done, mam_preds, state, no
         if "mam" in w:
             mp = mam_preds.get((rk, tp))
             if mp is None:
-                if now <= dl:
+                if mam_checked_at <= dl:
                     continue  # 締切まではまむの予想を待つ
-                reasons.append("まむ：締切までに予想が無い")
+                if pending_mam_at is not None and pending_mam_at <= dl:
+                    from .. import official
+                    limit = official.save_limit(rk, tp, r.get("post_time"))
+                    if limit is not None and (clock or mam_checked_at) < limit - timedelta(minutes=MAM_HOLD_MARGIN_MIN):
+                        waiting = True
+                        continue
+                    reasons.append("まむ：締切までに届いた予想が保留のまま、統合の確定時刻になった")
+                else:
+                    reasons.append("まむ：締切までに予想が無い")
+            elif _mam_late(mp, dl):
+                # 締切より後に置かれた予想は、受け付けても統合には入れない（統合がまむを待つのは締切まで。みに💚20261202-1・-8 重大1）
+                reasons.append(f"まむ：締切（{dl:%H:%M}）より後に届いた予想は統合に使わない（届いた {mp.get('received_at')}）")
             else:
                 use, ok, why = _mam_use(mp, roster)
                 if use:
@@ -835,7 +881,7 @@ def _integrated(led, rk, tp, inp, g, models, version, done, mam_preds, state, no
         led.add_prediction(rk, tp, m, version, payload, sha(canonical(inp["snapshots"]))[:16],
                            sha(canonical(w))[:16], code_hash())
         added += 1
-    return added
+    return added, waiting
 
 
 def odds_check(paths) -> pd.DataFrame:

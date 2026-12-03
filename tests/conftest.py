@@ -15,6 +15,22 @@ def before_post_clock(monkeypatch):
     from keiba.ledger import Ledger
     monkeypatch.setattr(Ledger, "_now", lambda self: at.astimezone(timezone.utc).isoformat(timespec="seconds"))
 
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "real_ctime: 置いた時刻に変更の記録の時刻（ctime）も使う、本物の動きで試す")
+
+
+@pytest.fixture(autouse=True)
+def placed_time_is_mtime(monkeypatch, request):
+    """置いた時刻は本当は更新時刻と変更の記録の時刻（ctime）の遅い方。ctime は時刻を書き換えても「今」になり、合成の時計
+    （2025-08-30 など）では作れないので、ふつうの試験は更新時刻だけで見る。ctime の動きは real_ctime の試験で本物の時計で確かめる。"""
+    if request.node.get_closest_marker("real_ctime"):
+        return
+    from keiba.live import mam
+    monkeypatch.setattr(mam, "_placed_ns", lambda st: st.st_mtime_ns)
+
+
 VENUES = ["東京", "京都"]
 
 

@@ -12,7 +12,9 @@
   keiba live wallets      仮想の財布（方式×配分）の成績
   keiba review [--month YYYY-MM]  月次の振り返り（data/review/<月>.html・.json）
   keiba mam export        まむ（文章AI方式）への入力の束を data/mam/outbox/ に書く
-  keiba mam import <file> まむの予想を検証して台帳に入れる（締切後は受け付けない）
+  keiba mam import [file] まむの予想を検証して台帳に入れる。file を省くと data/mam/inbox/ の新しい中身を読む
+                          時刻は3つ：予想の作成（generated_at）は締切まで／取り込みは締切＋10分まで（取り込んだ時刻）／
+                          統合（市場＋学習＋まむ）に入るのは締切までに inbox に置いた予想だけ（置いた時刻＝ファイルの更新・改名の遅い方）
   keiba app [--port 8765] [--open] [--notify] [--lan]  確認アプリ（予想を見る・購入を記録する。ふだんはこのMacの中だけ）
   keiba all        上を順に全部
 """
@@ -21,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from contextlib import contextmanager
 
 import pandas as pd
 
@@ -110,13 +113,34 @@ def cmd_live(paths, args):
         print(w.attrs.get("note", ""))
 
 
+@contextmanager
+def _tick_lock(root):
+    """見回りと手動の inbox 一括取り込みで、受付結果と控えの書き込みを共有する。"""
+    import fcntl
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / "tick.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
 def cmd_mam(paths, args):
-    from .live.mam import export_packets, import_predictions
+    from .live.mam import export_packets, import_inbox, import_predictions
     if args.action == "export":
         files = export_packets(paths)
         print(f"まむへの入力 {len(files)} 件 → {paths.data_dir / 'mam' / 'outbox'}")
-    else:
+    elif args.file:
         print(json.dumps(import_predictions(paths, args.file), ensure_ascii=False, indent=1))
+    else:
+        with _tick_lock(paths.data_dir / "live") as acquired:
+            if not acquired:
+                print(json.dumps({"skipped": "見回りか inbox の取り込みがまだ動いている"}, ensure_ascii=False))
+                return
+            print(json.dumps(import_inbox(paths), ensure_ascii=False))
+            print(f"結果 → {paths.data_dir / 'mam' / 'inbox_results'}")
 
 
 def cmd_review(paths, args):
@@ -203,28 +227,62 @@ def _republish(paths, col, out: dict):
     out["mam_retry_seconds"] = round(time.monotonic() - start, 2)   # 置き直しにかかった時間（数える時間・入力を作れない時点の読み直しも含む）
 
 
+def _take_inbox(paths, col, out: dict):
+    """まむの返し先（data/mam/inbox/）の新しい中身を取り込む。失敗しても収集は止めない（次の回に同じ中身を読み直す）。
+    受け付けた・受け付け済みに戻した予想があれば、予想・統合を動かす印を立てる（新しいページが無い回でも、統合が動く）。
+    取り込みは印のファイル（data/mam/inbox_live_needed.json）も残す。見回りの状態に印を保存してからそのファイルを消すので、
+    受付の後・印の保存の前に止まっても、次の回でこの印を拾ってやり直す（みに💚20261202-1 要修正3・-8 要修正2）。
+    この回に分かった保留は、受付結果の保存が一時的に失敗しても統合へ渡す。"""
+    from .live import mam
+    try:
+        flags: dict = {}
+        got = mam.import_inbox(paths, flags)
+        err = "; ".join(got.get("errors") or [])[:300] or None
+    except Exception as exc:
+        got, err, flags = {}, repr(exc)[:300], {}
+    if err:
+        out["mam_inbox_error"] = err
+        if col.state.get("mam_inbox_told") != err:   # 同じ失敗は直るまで1回だけ知らせる（5分ごとに知らせない）
+            col.state["mam_inbox_told"] = err
+            col._write_state()
+            _notify("まむの予想の取り込みに失敗", err[:120])
+    shown = {k: v for k, v in got.items() if k != "errors"}
+    if shown.get("files") or shown.get("busy"):
+        out["mam_inbox"] = shown
+    told = not err and col.state.pop("mam_inbox_told", None) is not None
+    need = flags.get("live_needed") or mam.live_needed(paths)
+    if need:
+        col._live_needed()
+    if told or need:
+        col._write_state()
+    if need:
+        try:
+            mam.clear_live_needed(paths)
+        except OSError:
+            pass   # 消せなければ、次の回にもう一度動かすだけ
+    return flags.get("waiting_slots")
+
+
 def cmd_collect(paths, args):
     from .live.collector import Collector
+    from .live.wallet import prediction_clock, run_live
     root = paths.data_dir / "live"
     if args.action == "tick":
-        import fcntl
-        root.mkdir(parents=True, exist_ok=True)
-        # 見回りは1つずつ（重なると状態の書込みで落ち、取得ずみの記録も消える）。鍵はプロセスが終われば外れる
-        with open(root / "tick.lock", "a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
+        with _tick_lock(root) as acquired:
+            if not acquired:
                 print(json.dumps({"skipped": "前の見回りがまだ動いている"}, ensure_ascii=False))
                 return
             col = Collector(root)
             out = col.tick(notify=_notify)
+            inbox_scan_started = prediction_clock()
+            # この回に取り込んだ予想と保留を、同じ回の統合で使う。
+            inbox_waiting = _take_inbox(paths, col, out)
             if col.live_pending():   # 新しいページ・取りやめ・前の回の失敗のどれかがある
-                from .live.wallet import run_live
                 from datetime import date as _date
                 # 前の回が最後まで終わっていない（途中で止まった・失敗した）か。今日の月を、始める印と同じ保存で月次の書く予定に足す
                 interrupted = col.live_started({_date.today().strftime("%Y-%m")})
                 try:
-                    out["live"] = run_live(paths)
+                    out["live"] = run_live(paths, inbox_scan_started=inbox_scan_started, inbox_waiting=inbox_waiting)
                     out["mam_packets"] = _place(paths, col, _due(paths, col, out), out)   # 締切前で置けていない時点だけ。締切を過ぎた時点は置かない
                     months: set = set()
                     if out["live"].get("settled") or interrupted:
@@ -235,7 +293,8 @@ def cmd_collect(paths, args):
                         months = {x.strftime("%Y-%m") for x in days} | set(out["live"].get("months") or [])
                     review_failed = _write_reviews(paths, col, months)
                     failed = out["live"].get("failed")   # 一部のレース・方式だけの失敗：ほかは書けている。次の回にやり直す
-                    new = col.live_finished((failed or []) + review_failed, out["live"].get("retry_now", True))
+                    new = col.live_finished((failed or []) + review_failed, out["live"].get("retry_now", True),
+                                            mam_waiting=out["live"].get("mam_waiting", False))
                     if new:
                         _notify("予想・精算の一部に失敗", "; ".join(new)[:120])
                 except Exception as exc:  # 予想の失敗で収集を止めない（次の回にやり直す）
