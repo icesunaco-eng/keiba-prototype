@@ -1211,16 +1211,34 @@ def test_two_weeks_reads_archived_snapshots(live_paths, tmp_path, monkeypatch):
     assert "東京5R" in out.replace(" ", "") and "東京6R" not in out.replace(" ", "")      # 2週間の表示は14日で区切る
 
 
-def _autostart(tmp_path, *args, stop="ok", start="ok", loaded=True, remote_code="401"):
+def _autostart(tmp_path, *args, stop="ok", start="ok", loaded=True, remote_code="401", lag=0, flaky=0):
+    """launchctl の模擬。bootout のあと lag 回の呼び出しのあいだは、まだ登録が残っている（本物の macOS と同じ）。
+    残っているあいだの bootstrap は、本物と同じ「Bootstrap failed: 5」で断る（2026-12-04 に Mac で起きた）。
+    flaky 回までの bootstrap は、消えたあとでも同じエラーで断る。"""
     import subprocess
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
+    (tmp_path / "job").write_text("loaded" if loaded else "absent")
+    (tmp_path / "lag").write_text("0")
+    (tmp_path / "flaky").write_text(str(flaky))
     (bindir / "launchctl").write_text(f"""#!/bin/sh
 echo "launchctl $1" >> "{tmp_path}/calls"
+n=$(cat "{tmp_path}/lag")
+lagging=0
+if [ "$n" -gt 0 ]; then echo $((n - 1)) > "{tmp_path}/lag"; lagging=1; fi
 case "$1" in
-print) {"exit 0" if loaded else 'echo "Could not find service" >&2; exit 113'} ;;
-bootout) {"exit 0" if stop == "ok" else 'echo "fake bootout failed" >&2; exit 5'} ;;
-bootstrap) {"exit 0" if start == "ok" else 'echo "fake bootstrap failed" >&2; exit 5'} ;;
+print)
+  if [ $lagging = 1 ] || [ "$(cat "{tmp_path}/job")" = loaded ]; then exit 0; fi
+  echo "Could not find service" >&2; exit 113 ;;
+bootout)
+  {":" if stop == "ok" else 'echo "fake bootout failed" >&2; exit 5'}
+  echo absent > "{tmp_path}/job"; echo {lag} > "{tmp_path}/lag" ;;
+bootstrap)
+  if [ $lagging = 1 ]; then echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; fi
+  f=$(cat "{tmp_path}/flaky")
+  if [ "$f" -gt 0 ]; then echo $((f - 1)) > "{tmp_path}/flaky"; echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; fi
+  {":" if start == "ok" else 'echo "fake bootstrap failed" >&2; exit 5'}
+  echo loaded > "{tmp_path}/job" ;;
 esac
 """)
     (bindir / "launchctl").chmod(0o755)
@@ -1232,7 +1250,7 @@ esac
 """)
     (bindir / "curl").chmod(0o755)
     home = tmp_path / "home"
-    env = {"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(home), "TMPDIR": str(tmp_path)}
+    env = {"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(home), "TMPDIR": str(tmp_path), "KEIBA_AUTOSTART_PAUSE": "0"}
     repo = Path(__file__).resolve().parents[1]
     return subprocess.run(["sh", str(repo / "tools/app/autostart.sh"), *args], env=env, capture_output=True, text=True)
 
@@ -1252,6 +1270,57 @@ def test_failed_reinstall_keeps_current_plist(tmp_path):
     first.mkdir()
     r = _autostart(first, "install", loaded=False)                    # 初めて：LaunchAgents のフォルダも無い
     assert r.returncode == 0 and (first / "home/Library/LaunchAgents/com.heroines.keiba-app.plist").exists()
+
+
+def test_reinstall_waits_until_the_old_job_is_gone(tmp_path):
+    # 2026-12-04 の Mac：bootout の直後に bootstrap して「Bootstrap failed: 5」。前の設定にも戻せず、アプリが止まった
+    plist = tmp_path / "home/Library/LaunchAgents/com.heroines.keiba-app.plist"
+    plist.parent.mkdir(parents=True)
+    plist.write_text("OLD")
+    r = _autostart(tmp_path, "install", "--tailscale", TS_NAME, lag=2)
+    assert r.returncode == 0, r.stderr
+    assert f"--remote-name {TS_NAME}" in plist.read_text()
+    calls = (tmp_path / "calls").read_text().splitlines()
+    i = calls.index("launchctl bootout")
+    assert calls[i + 1:] == ["launchctl print"] * 3 + ["launchctl bootstrap"]   # 消えるまで待ってから登録する
+    assert (tmp_path / "job").read_text().strip() == "loaded"
+
+
+def test_reinstall_gives_up_when_the_old_job_does_not_go_away(tmp_path):
+    plist = tmp_path / "home/Library/LaunchAgents/com.heroines.keiba-app.plist"
+    plist.parent.mkdir(parents=True)
+    plist.write_text("OLD")
+    r = _autostart(tmp_path, "install", lag=100)
+    assert r.returncode == 1 and plist.read_text() == "OLD"
+    assert "止まりきらなかった" in r.stderr and "もう一度" in r.stderr
+    assert "bootstrap" not in (tmp_path / "calls").read_text()             # 残っているのに登録しにいかない
+
+
+def test_reinstall_retries_a_refused_registration(tmp_path):
+    plist = tmp_path / "home/Library/LaunchAgents/com.heroines.keiba-app.plist"
+    plist.parent.mkdir(parents=True)
+    plist.write_text("OLD")
+    r = _autostart(tmp_path, "install", flaky=2)                    # 2回断られても3回目で登録できる
+    assert r.returncode == 0, r.stderr
+    assert "com.heroines.keiba-app" in plist.read_text()
+    assert (tmp_path / "calls").read_text().count("launchctl bootstrap") == 3
+    plist.write_text("OLD")
+    r = _autostart(tmp_path, "install", flaky=6)                    # ずっと断られたら前の設定に戻そうとして、そう伝える
+    assert r.returncode == 1 and plist.read_text() == "OLD"
+    assert "前の設定でも登録し直せなかった" in r.stderr
+
+
+def test_uninstall_waits_until_the_job_is_gone(tmp_path):
+    plist = tmp_path / "home/Library/LaunchAgents/com.heroines.keiba-app.plist"
+    plist.parent.mkdir(parents=True)
+    plist.write_text("OLD")
+    trash = tmp_path / "bin/trash"
+    (tmp_path / "bin").mkdir(exist_ok=True)
+    trash.write_text(f'#!/bin/sh\nmv "$1" "{tmp_path}/trashed"\n')
+    trash.chmod(0o755)
+    r = _autostart(tmp_path, "uninstall", lag=2)
+    assert r.returncode == 0, r.stderr
+    assert not plist.exists() and (tmp_path / "trashed").read_text() == "OLD"
 
 
 def test_autostart_tailscale_name_is_checked(tmp_path):
@@ -1340,8 +1409,8 @@ def test_failed_plist_move_rolls_back_running_job(tmp_path):
     calls = (tmp_path / "calls").read_text().split("\n")
     assert r.returncode == 1 and plist.read_text() == "OLD"
     assert "置けなかった" in r.stderr and "前の設定で登録し直した" in r.stderr
-    # 新しい登録のあとに外して、前の設定で登録し直している
-    assert calls[-4:-1] == ["launchctl bootstrap", "launchctl bootout", "launchctl bootstrap"]
+    # 新しい登録のあとに外して、消えたのを確かめてから前の設定で登録し直している
+    assert calls[-5:-1] == ["launchctl bootstrap", "launchctl bootout", "launchctl print", "launchctl bootstrap"]
 
 
 # ---------------- 再検証（💚20261121-3）の反例 ----------------
