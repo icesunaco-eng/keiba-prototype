@@ -1139,7 +1139,9 @@ def test_tick_does_not_wait_for_manual_review_lock(env, monkeypatch):
         with open(col.root / "tick.lock", "a") as lock:              # 収集の鍵は外れている（次の見回りが動ける）
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(lock, fcntl.LOCK_UN)
-    assert not told
+    # 「今週末のレースが予定表に1つも無い」の警告（2026-12-14 追加）は、この試験の予定表（8月のレースだけ・
+    # 一覧の更新を止めている）では日曜に出て当然なので除く。鍵を待ったことによる失敗の知らせが無いことを見る
+    assert not [t for t in told if "今週末" not in t[1]]
     tick(datetime(2025, 9, 7, 16, 5, tzinfo=JST))                   # 鍵が外れた後のふつうの見回り
     assert (out / "2025-08.json").exists() and "2025-08" not in review.stale_months(paths)
     assert not json.loads((col.root / "state.json").read_text()).get("review_months")
