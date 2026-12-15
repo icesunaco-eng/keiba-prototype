@@ -100,6 +100,9 @@ def test_outage_notifies_once_and_recovers(env,monkeypatch):
     for m in (15,20,25):
         tick(paths,monkeypatch,datetime(2025,8,30,12,m,tzinfo=JST),"索引",boom)
     assert len(sent)==1
-    tick(paths,monkeypatch,datetime(2025,8,30,12,30,tzinfo=JST),"",None)
+    # 直った回は、索引も開催のページも読める（空の開催のページは 2026-12-14 から「読めない」失敗に数える）
+    from tests.test_race_list_header import new_race_list
+    readable=new_race_list(title="2025年8月30日（土曜） 3回東京1日")
+    tick(paths,monkeypatch,datetime(2025,8,30,12,30,tzinfo=JST),"一覧",lambda:readable)
     s=json.loads((col.root/"state.json").read_text())
-    assert s["refreshed_at"].startswith("2025-08-30T12:30") and not s.get("refresh_failed")
+    assert s["refreshed_at"].startswith("2025-08-30T12:30") and not s.get("refresh_failed") and s["refresh_unreadable"]==[]

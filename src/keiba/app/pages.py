@@ -264,6 +264,13 @@ def _stale_banner(ctx, src) -> str:
     health = ctx.get("health") or {}
     checked = health.get("checked_at")
     now = now_jst()
+    # 収集は動いているのに失敗・警告が出ているとき（一覧が読めない・週末のレースが0件など）は、
+    # これからのレースが無くても出す（2026-12-12・13 は「まだレースが無いよ」だけで、止まったと分からなかった）
+    problems = [str(x) for x in (health.get("errors") or []) + (health.get("warnings") or [])]
+    if problems:
+        more = f"ほか{len(problems) - 1}件。" if len(problems) > 1 else ""
+        return (f'<div class="err small">収集で気になることがあるよ：{h(problems[0][:120])}。{more}'
+                '<a href="/status"><u>データの状態</u></a></div>')
     soon = [r for r in src.races.values() if (post_datetime(r) or now) > now and (post_datetime(r) - now).days < 7]
     if not soon:
         return ""
@@ -1248,7 +1255,8 @@ def status_page(ctx, src, store, q, extra: dict) -> str:
     health, odds = extra.get("health") or {}, extra.get("odds") or {}
     lines = [("収集の最終確認", (health.get("checked_at") or "—")[:16].replace("T", " ")),
              ("知っているレース", f'{health.get("races_known", len(src.races)):,}R' if health or src.races else "—"),
-             ("取り損ね", f'{len(health.get("missed") or [])}件'), ("失敗", f'{len(health.get("errors") or [])}件')]
+             ("取り損ね", f'{len(health.get("missed") or [])}件'), ("失敗", f'{len(health.get("errors") or [])}件'),
+             ("警告", f'{len(health.get("warnings") or [])}件')]
     body = ["<h1>データの状態</h1><p class='lead'>古い情報を最新と見せないための確認</p>",
             '<div class="card"><h2>収集</h2>' + "".join(f'<div class="row small" style="padding:3px 0"><span class="muted">{h(a)}</span><span>{h(b)}</span></div>' for a, b in lines) + "</div>"]
     if odds:
@@ -1259,7 +1267,7 @@ def status_page(ctx, src, store, q, extra: dict) -> str:
     body.append(f'<div class="card"><h2>このアプリが読んだもの</h2><div class="small">{h(MODES[src.mode])}・予想 {sum(len(v) for v in src.preds.values()):,}件・'
                 f'精算 {len(src.settlements):,}件</div><div class="muted small">読み込み {datetime.fromtimestamp(src.loaded_at):%m/%d %H:%M}</div>'
                 + "".join(f'<div class="err small">{h(n)}</div>' for n in src.notes) + "</div>")
-    for w in (health.get("errors") or [])[:3]:
+    for w in ((health.get("errors") or []) + (health.get("warnings") or []))[:3]:
         body.append(f'<div class="err small">{h(w)}</div>')
     return layout(ctx, "データの状態", "".join(body), None, "/menu", "データの状態")
 

@@ -96,7 +96,11 @@ def _t(node) -> str:
 def parse_race_list(page: str) -> dict:
     """出馬表の「開催場別レース一覧」。日付・場・各レース（R・発走時刻・距離・頭数・出馬表/オッズのcname）。"""
     doc = lxml_html.fromstring(page)
-    title = _t(doc.xpath('//table[@id="race_list"]//h2')[0]) if doc.xpath('//table[@id="race_list"]//h2') else ""
+    # 見出し（日付・回・場・日）の場所：前は表の中（caption の h2）。2026-12 の実物では表のすぐ上の
+    # <div class="race_list_header"> の h2 に移った（12/12・13 の6開催で確認）。どちらの形も読む
+    heads = (doc.xpath('//table[@id="race_list"]//h2')
+             or doc.xpath('//div[contains(concat(" ", normalize-space(@class), " "), " race_list_header ")]//h2'))
+    title = _t(heads[0]) if heads else ""
     m = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日.*?(\d+)回(\S+?)(\d+)日", title)
     meeting = {}
     if m:

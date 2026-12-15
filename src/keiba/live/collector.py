@@ -41,6 +41,25 @@ def deadline(race_date: str, post_time: str, tp: str) -> datetime:
 
 
 REFRESH_MINUTES = 30
+
+
+def empty_weekend(races: dict, now: datetime) -> str | None:
+    """金曜0時〜日曜17時に、その週末（土・日）のレースが予定表に1つも無ければ知らせの文を返す。
+
+    2026-12-12・13 は、一覧の読取が日付を取れず、エラー無しのまま週末のレースが0件だった。読み方がまた
+    変わっても黙って週末を落とさないための見張り。開催の無い週（年末年始など）にも出るので、警告として扱う。"""
+    now = now.astimezone(JST)
+    wd = now.weekday()   # 月=0 … 金=4・土=5・日=6
+    if wd < 4 or (wd == 6 and now.hour >= 17):
+        return None
+    sat = now.date() + timedelta(days=5 - wd)
+    days = {sat.isoformat(), (sat + timedelta(days=1)).isoformat()}
+    if any(r.get("race_date") in days for r in races.values()):
+        return None
+    return (f"今週末（{sat:%m/%d}・{sat + timedelta(days=1):%m/%d}）のレースが予定表に1つも無い"
+            "（開催の無い週ならこのままでいい。開催があるなら一覧の読取を確かめて）")
+
+
 ARCHIVE_FILE = "races_archive.jsonl"   # 予定表から外したレースの記録（追記だけ）
 KEEP_FIELDS = ("post_time", "field_size", "race_name", "surface", "distance_m")   # 一覧の再取得で欠けても前の値を残す欄
 ARCHIVE_FIELDS = ("race_date", "venue", "race_number", "race_name", "post_time", "field_size", "field_size_history",
@@ -352,16 +371,24 @@ class Collector:
     def refresh(self, force: bool = False):
         last = self.state.get("refreshed_at")
         if not force and last and self.now() - datetime.fromisoformat(last) < timedelta(minutes=REFRESH_MINUTES):
+            # 前の更新で読めない開催があったら、取り直す回まで失敗のまま見せる（間の回で「直った」扱いにして
+            # 30分ごとに知らせ直さない。health.json の errors にも出し続ける）
+            if self.state.get("refresh_unreadable"):
+                raise RuntimeError("; ".join(self.state["refresh_unreadable"]))
             return
         index = self.client.get(*jra.ENTRY_INDEX)
-        failed = []
+        failed, unreadable = [], []
         for path, cname in jra.links(index):
             if not cname.startswith("pw01drl"):
                 continue
             try:
                 page = self.client.get(path, cname)
                 meeting = jra.parse_race_list(page)
-                if not meeting.get("race_date"):
+                if not meeting.get("race_date") or not meeting.get("venue") or not meeting["races"]:
+                    # 開催のページは取れたのに、日付・場・レースを読めない：黙って飛ばさず失敗として残す
+                    # （2026-12-06〜13 に見出しの場所が変わり、エラー無しで新しい開催を1つも足せなかった）
+                    what = "日付・場" if not meeting.get("race_date") or not meeting.get("venue") else "レースの行"
+                    unreadable.append(f"一覧 {cname}: {what}を読めない（ページの形が変わった可能性）"[:200])
                     continue
                 for r in meeting["races"]:
                     rk = f"{meeting['race_date']}|{meeting['venue']}|{r['race_number']}"
@@ -378,8 +405,13 @@ class Collector:
         if failed:   # 更新ずみにせず、次の回にもう一度
             self._write_state()
             raise RuntimeError("; ".join(failed))
+        # 読めない開催があっても、取り直しは30分ごとのまま（形が変わったページを5分ごとに取りに行かない）。
+        # 読めた開催は上で足してある
         self.state["refreshed_at"] = self.now().isoformat(timespec="seconds")
+        self.state["refresh_unreadable"] = unreadable
         self._write_state()
+        if unreadable:
+            raise RuntimeError("; ".join(unreadable))
 
     # ---- 取る ----
     def due(self) -> list[tuple[str, str]]:
@@ -673,6 +705,13 @@ class Collector:
         notified = self.state.setdefault("missed_notified", [])
         new_missed = [k for k in missed if k not in notified]
         tell = errors + ([refresh_error] if first_refresh_failure else [])   # 一覧の更新の失敗は、続いている間1回だけ知らせる
+        warnings = []
+        weekend = empty_weekend(self.state["races"], self.now())
+        if weekend:
+            warnings.append(weekend)
+            if self.state.get("empty_weekend_notified") != weekend[:20]:   # 同じ週末は1回だけ知らせる
+                tell.append(weekend)
+                self.state["empty_weekend_notified"] = weekend[:20]
         if refresh_error:
             errors.append(refresh_error)
         if (new_missed or tell) and notify:
@@ -682,7 +721,7 @@ class Collector:
             self.state["review_months"] = sorted(set(self.state.get("review_months") or [])
                                                  | {k[:7] for k in new_missed})
         health = {"checked_at": self.now().isoformat(timespec="seconds"), "missed": missed, "errors": errors,
-                  "races_known": len(self.state["races"]), "taken": len(self.state["taken"])}
+                  "races_known": len(self.state["races"]), "taken": len(self.state["taken"]), "warnings": warnings}
         write_atomic(self.root / "health.json", json.dumps(health, ensure_ascii=False, indent=1))   # 画面が途中を読まない
         # 終わった開催は state から外す（7日より前）。外す前に、レースの情報（頭数・発走時刻など）を
         # races_archive.jsonl に1行ずつ追記して残す（確認アプリが、過去のレースの結果がそろっているかを確かめるのに使う）
