@@ -281,6 +281,7 @@ class Collector:
         self.now = now
         self.state_path = self.root / "state.json"
         self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {"races": {}, "taken": {}}
+        self.tick_warnings: list[str] = []
 
     # ---- 保存 ----
     def _save(self, race_key: str | None, kind: str, tp: str | None, path: str, cname: str, page: str,
@@ -667,6 +668,7 @@ class Collector:
         told = self.state.get("live_failures", [])
         new = [f for f in failures if f not in told]
         self.state["live_failures"] = (told + new)[-200:] if failures else []
+        self.state["live_problems"] = list(failures)[:50]   # 今の失敗だけ（health.json の警告に出す。直ったら消える）
         self.state["live_pending"] = bool(failures) or mam_waiting
         self.state["live_running"] = bool(failures)
         if not failures:
@@ -677,6 +679,50 @@ class Collector:
             self.state.pop("live_retry_at", None)
         self._write_state()
         return new
+
+    def _held(self) -> dict:
+        """予想・精算の側が読み取りで保留にしたレースと理由（held.json）。無い・読めないときは空。"""
+        try:
+            held = json.loads((self.root / "held.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return held if isinstance(held, dict) else {}
+
+    def live_warnings(self) -> list[str]:
+        """予想・精算・月次の側で続いている問題（health.json の warnings に出す）。
+        2026-12-19 中京6R は、出馬表を読めずに予想も精算も月次も止まったのに、health.json は失敗0・警告0だった。
+        レースごと読めないもの（月次も止まる）は直るまで、1つの時点だけの保留は開催日が過ぎるまで出す。"""
+        today = self.now().date().isoformat()
+        out = []
+        for key, why in self._held().items():
+            if key == "_snapshots_bad_lines":
+                out.append(f"収集の目録に読めない行がある：{why}")
+            elif key.count("|") == 2:
+                out.append(f"{key} の原本を読めない（このレースの予想・精算と、その月の月次が止まる）：{why}"[:300])
+            elif key[:10] >= today:
+                out.append(f"{key} の入力を保留：{why}"[:300])
+        for f in [*(self.state.get("live_problems") or []), *(self.state.get("review_problems") or [])]:
+            if f not in out:
+                out.append(str(f)[:300])
+        return out
+
+    def report_live(self, notify=None):
+        """予想・精算の回の後に、続いている問題を health.json に書き足し、新しく保留になったレースを1回だけ知らせる。"""
+        path = self.root / "health.json"
+        try:
+            health = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        health["warnings"] = [*self.tick_warnings, *self.live_warnings()]
+        write_atomic(path, json.dumps(health, ensure_ascii=False, indent=1))
+        held = {k: v for k, v in self._held().items() if k.count("|") == 2}
+        told = self.state.get("held_told") or []
+        new = [k for k in held if k not in told]
+        if sorted(held) != sorted(told):   # 直ったレースは外す（また読めなくなったら知らせる）
+            self.state["held_told"] = sorted(held)
+            self._write_state()
+        if new and notify:
+            notify(f"原本を読めないレース {len(new)}件", "; ".join(f"{k}：{held[k]}" for k in new[:3])[:200])
 
     def tick(self, log=print, notify=None) -> dict:
         done, errors, refresh_error = [], [], None
@@ -712,6 +758,8 @@ class Collector:
             if self.state.get("empty_weekend_notified") != weekend[:20]:   # 同じ週末は1回だけ知らせる
                 tell.append(weekend)
                 self.state["empty_weekend_notified"] = weekend[:20]
+        self.tick_warnings = list(warnings)   # この見回りで見つけた警告（report_live が書き直すときに残す）
+        warnings += self.live_warnings()
         if refresh_error:
             errors.append(refresh_error)
         if (new_missed or tell) and notify:
