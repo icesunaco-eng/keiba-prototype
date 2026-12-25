@@ -152,7 +152,8 @@ def parse_card(page: str) -> list[dict]:
         hid = re.search(r"pw01dud\d{2}(\d{10})", a[0].get("href", "")) if a else None
         age = _t(tr.xpath('.//p[@class="age"]')[0]) if tr.xpath('.//p[@class="age"]') else ""
         am = re.match(r"(牡|牝|セ|騸)(\d+)", age)
-        wt = re.search(r"([\d.]+)", _t(tr.xpath('.//td[contains(@class,"jockey")]//p[@class="weight"]')[0])) if tr.xpath('.//td[contains(@class,"jockey")]//p[@class="weight"]') else None
+        # 騎手が未定の馬は斤量が「--.-kg」（2026-12-19 中京6R の1時間前）。数字の形だけを読み、それ以外は不明（None）にする
+        wt = re.search(r"(\d+(?:\.\d+)?)", _t(tr.xpath('.//td[contains(@class,"jockey")]//p[@class="weight"]')[0])) if tr.xpath('.//td[contains(@class,"jockey")]//p[@class="weight"]') else None
         bm = horse.xpath('.//span[@class="bloodmare"]')
         mare = horse.xpath('.//li[@class="mare"]')
         mare_text = _t(mare[0]).replace("母:", "").replace("母：", "") if mare else ""

@@ -280,6 +280,7 @@ def cmd_collect(paths, args):
             if col.live_pending():   # 新しいページ・取りやめ・前の回の失敗のどれかがある
                 from datetime import date as _date
                 # 前の回が最後まで終わっていない（途中で止まった・失敗した）か。今日の月を、始める印と同じ保存で月次の書く予定に足す
+                col.state["review_problems"] = []   # 月次の失敗は、この回の結果（live_finished）に入る
                 interrupted = col.live_started({_date.today().strftime("%Y-%m")})
                 try:
                     out["live"] = run_live(paths, inbox_scan_started=inbox_scan_started, inbox_waiting=inbox_waiting)
@@ -304,6 +305,9 @@ def cmd_collect(paths, args):
             else:
                 # 予想・精算は動かさない回でも、精算が増えたのに古いままの月次があれば書き直す
                 failed = _write_reviews(paths, col, set())
+                if (col.state.get("review_problems") or []) != failed:
+                    col.state["review_problems"] = failed
+                    col._write_state()
                 if failed:
                     out["review_error"] = failed
                     told = col.state.get("review_told", [])
@@ -314,6 +318,7 @@ def cmd_collect(paths, args):
                         _notify("月次の振り返りを書けない", "; ".join(new)[:120])
                 elif col.state.pop("review_told", None) is not None:
                     col._write_state()
+            col.report_live(notify=_notify)   # 予想・精算・月次の側で続いている問題も health.json と画面に出す
             if "mam_packets" not in out:
                 _republish(paths, col, out)   # 締切前なのに置けていない入力があれば、その時点だけ置く
             print(json.dumps(out, ensure_ascii=False))
